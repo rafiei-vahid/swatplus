@@ -38,6 +38,7 @@
       public :: mf6_withhold_aquifer, mf6_note_unmet
       public :: mf6_drive_capture
       public :: mf6_sameday_two_phase, mf6_sameday_phase2, mf6_sameday_between
+      public :: mf6_channel_exchange, mf6_sameday_exchange
 
       logical :: mf6_active = .false.    !! set .true. once MF6 is initialized
       character(len=256) :: mf6_ws = "." !! MF6 workspace (relative to TxtInOut)
@@ -221,6 +222,8 @@
       !! outer iteration is fed the channel inflows of a TRIAL routing pass run under the exchange of the iteration before, in a
       !! forked copy of the process (module mf6_trial); the loop ends when MF6 has converged and no channel's inflow moved by more
       !! than the tolerance. exchange = lagged keeps yesterday's exchange and exists for the identity rows (I1 to I3).
+      !! trial_rule = share (the default): a trial applies the share of a channel's water that SFR passed on, not SFR's
+      !! exchange as a volume (mf6_channel_exchange says why); the day's last trial and the committed pass apply the volume.
       !! Design: documents/ops/two-way-same-day-2026-11-30/DESIGN.md (SWATGenX repo), sections 4 to 7 and 11.
       logical :: sd_on = .false.         !! mf6_sameday.con is present
       logical :: sd_same = .false.       !! exchange = sameday
@@ -228,7 +231,11 @@
       integer :: sd_trials = 0           !! exchange = lagged: discarded trials a day (row I3)
       real(c_double) :: sd_tol_rel = 1.0e-6_c_double     !! loop tolerance: this share of the channel's inflow ...
       real(c_double) :: sd_tol_abs = 1.0e-3_c_double     !! ... plus this many m3 per channel-day
-      integer :: sd_cap = 200            !! most sweeps a day (also capped by the flow solution's MXITER)
+      integer :: sd_cap = 400            !! most sweeps a day (also capped by the flow solution's MXITER)
+      integer :: sd_mean_from = -1       !! a day's pushes after this many sweeps are means (-1 = longest chain of D + 2; 0 = never)
+      logical :: sd_prop = .true.        !! trial_rule = share
+      integer :: sd_trace_from = 0       !! mf6_sameday_trace.out holds rows from this sweep of a day on (0 = no such file)
+      integer :: sd_trace_day = 1        !! ... and from this coupled day on
       integer :: sd_wait = 600           !! seconds the parent waits for one trial child
       character(len=16) :: sd_plant = "none"             !! a planted fault for an acceptance row's control; named in the mode line
       character(len=600) :: sd_mode = ""                 !! the mode line: printed once, and first in mf6_sameday.out
@@ -245,10 +252,21 @@
       real(c_double), allocatable :: sd_hin_new(:)       !! inflows returned by the newest trial (the slots of drv_hin)
       real(c_double), allocatable :: sd_hin_push(:)      !! inflows last pushed to SFR
       real(c_double), allocatable :: sd_bf_old(:)        !! (0:max_gis) the exchange the next-to-last trial ran under
+      !! the share rule: what the newest flow iteration says of each driven channel (m3/day)
+      real(c_double), allocatable :: sd_gain(:), sd_loss(:)   !! (0:max_gis) SFR's gains and its losses in the channel's reaches
+      real(c_double), allocatable :: sd_supply(:)        !! (0:max_gis) the inflow that iteration was given for the channel
+      real(c_double), allocatable :: sd_share(:)         !! (0:max_gis) (supply + gains - losses) / (supply + gains), in 0..1
+      logical, allocatable :: sd_shared(:)               !! (0:max_gis) sd_share is set for this channel
+      logical :: sd_share_now = .false.  !! the trial being run applies the share rule (set by the parent before the fork)
+      logical :: sd_d_plain = .false.    !! this day's trials apply the volume (the key, or a confirming trial that failed)
+      integer :: sd_tr_iu = 0, sd_tr_rows = 0            !! mf6_sameday_trace.out and its rows so far
+      integer, parameter :: sd_tr_max = 200000
       integer :: sd_iu = 0                               !! mf6_sameday.out; NEWUNIT is NEGATIVE, 0 = not open
+      integer :: sd_sw_iu = 0                            !! mf6_sameday_sweeps.out (exchange sameday only), as sd_iu
       !! the day's record
       integer :: sd_d_sweeps = 0, sd_d_trials = 0, sd_d_mean = 0, sd_d_gmax = -1, sd_d_nval = 0, sd_d_ndiff = 0
       integer :: sd_d_it(2) = 0, sd_d_cv(2) = -1
+      integer :: sd_d_nout = 0           !! driven channels outside the loop's tolerance at the newest test
       real(c_double) :: sd_d_dmax = 0.0_c_double
       !! the run's totals
       integer :: sd_days = 0, sd_tot_sweeps = 0, sd_max_sweeps = 0, sd_tot_trials = 0, sd_tot_ndiff = 0, sd_meandays = 0
@@ -936,6 +954,8 @@
         write (*,'(a,i0,a,i0)') "   same-day: inflow values compared between the committed pass and the last trial ", &
           sd_tot_nval, ", differing ", sd_tot_ndiff
         if (sd_iu /= 0) close (sd_iu)
+        if (sd_sw_iu /= 0) close (sd_sw_iu)
+        if (sd_tr_iu /= 0) close (sd_tr_iu)
       end if
       if (src_ready) write (*,'(a,es12.4,a)') &
         "   PFAS loaded to aquifer    = ", pfas_src_cum, " ug"
@@ -1088,6 +1108,29 @@
       if (bf_ready .and. gis >= 0 .and. gis <= max_gis) &
         mf6_channel_baseflow = bf_chan(gis)
       end function mf6_channel_baseflow
+
+      real(c_double) function mf6_channel_exchange(gis, inflow)
+      !! Q1167: the exchange a channel applies (m3/day; +ve = gain). It is mf6_channel_baseflow, bit for bit, except in a
+      !! same-day trial under the share rule. SFR computed its exchange for the inflow it was last given, and a trial's
+      !! inflow differs from that one until the loop closes. Applied as a volume, a loss that took all of yesterday's push
+      !! lets every later change of the inflow pass downstream whole, and the loop does not settle (smoke s2). So the
+      !! trial applies the share of the channel's water that SFR passed on:
+      !!     water out = share x (inflow + SFR's gains),   share = (supply + gains - losses) / (supply + gains)
+      !! With inflow = supply this is SFR's exchange exactly, so the loop's answer is the same one; a channel SFR dried
+      !! stays dry in the trial whatever its inflow. The day's last trial and the committed pass apply the volume.
+      integer, intent(in) :: gis
+      real, intent(in) :: inflow              !! the channel's inflow of the day before the exchange (m3)
+      mf6_channel_exchange = mf6_channel_baseflow(gis)
+      if (.not. (sd_trial .and. sd_share_now)) return
+      if (.not. bf_ready .or. gis < 0 .or. gis > max_gis) return
+      if (.not. sd_shared(gis)) return
+      mf6_channel_exchange = sd_share(gis) * (real(inflow, c_double) + sd_gain(gis)) - real(inflow, c_double)
+      end function mf6_channel_exchange
+
+      logical function mf6_sameday_exchange()
+      !! Q1167: the channels apply SFR's exchange of this day (mf6_sameday.con with exchange sameday)
+      mf6_sameday_exchange = sd_same
+      end function mf6_sameday_exchange
 
       logical function mf6_pfas_disch_active()
       !! true when MF6 supplies the channel groundwater-PFAS discharge
@@ -1697,12 +1740,16 @@
       !!   trials     0..9                 (default 0)         exchange lagged only: discarded trials a day (row I3)
       !!   tol_rel    real >= 0            (default 1.0e-6)    the loop's tolerance: this share of a channel's inflow ...
       !!   tol_abs    real >= 0            (default 1.0e-3)    ... plus this many m3 per channel-day
-      !!   max_sweeps 1..200               (default 200)       also capped by the flow solution's MXITER
+      !!   max_sweeps 1..1000              (default 400)       also capped by the flow solution's MXITER
+      !!   mean_from  auto | 0..1000       (default auto)      a day's pushes after this many sweeps are the mean of the newest
+      !!                                                       trial and the inflows last pushed; auto = the longest chain of
+      !!                                                       D plus 2; 0 = never
       !!   wait_s     1..3600              (default 600)       the parent's bound on one trial child
       !!   plant      none | second_push | drop_channel | inproc_trial | replay_prev | child_open | child_write
       use iso_fortran_env, only : int64
       implicit none
       character(len=64) :: hx, key, val
+      character(len=12) :: mftxt
       character(len=600) :: line
       character(kind=c_char) :: cver(512)
       character(len=60) :: ver
@@ -1710,7 +1757,8 @@
       type(c_funptr) :: fp
       integer(int64) :: nb
       integer :: iu, ios, ix, i
-      logical :: have
+      logical :: have, rule_set
+      rule_set = .false.
       inquire (file="mf6_sameday.con", exist=have)
       if (.not. have) then
         sd_mode = " MF6 COUPLER: same-day OFF (no mf6_sameday.con)"
@@ -1757,7 +1805,23 @@
           if (ios == 0 .and. .not. (sd_tol_abs >= 0.0_c_double)) ios = 1
         case ("max_sweeps")
           read (val,*,iostat=ios) sd_cap
-          if (ios == 0 .and. (sd_cap < 1 .or. sd_cap > 200)) ios = 1
+          if (ios == 0 .and. (sd_cap < 1 .or. sd_cap > 1000)) ios = 1
+        case ("mean_from")
+          if (val == "auto") then
+            sd_mean_from = -1
+          else
+            read (val,*,iostat=ios) sd_mean_from
+            if (ios == 0 .and. (sd_mean_from < 0 .or. sd_mean_from > 1000)) ios = 1
+          end if
+        case ("trial_rule")
+          if (val /= "share" .and. val /= "plain") ios = 1
+          sd_prop = (val == "share"); rule_set = .true.
+        case ("trace_from")
+          read (val,*,iostat=ios) sd_trace_from
+          if (ios == 0 .and. (sd_trace_from < 0 .or. sd_trace_from > 1000)) ios = 1
+        case ("trace_day")
+          read (val,*,iostat=ios) sd_trace_day
+          if (ios == 0 .and. sd_trace_day < 1) ios = 1
         case ("wait_s")
           read (val,*,iostat=ios) sd_wait
           if (ios == 0 .and. (sd_wait < 1 .or. sd_wait > 3600)) ios = 1
@@ -1779,6 +1843,10 @@
       if (sd_same .and. sd_trials /= 0) call coupler_fatal( &
         "mf6_sameday.con: trials is for exchange lagged (the same-day loop runs its own trials)")
       if (.not. sd_two .and. sd_trials /= 0) call coupler_fatal("mf6_sameday.con: trials needs phases 2")
+      if (.not. sd_same .and. rule_set) call coupler_fatal( &
+        "mf6_sameday.con: trial_rule is for exchange sameday (a trial under exchange lagged applies the volume)")
+      if (.not. sd_same .and. sd_trace_from > 0) call coupler_fatal("mf6_sameday.con: trace_from needs exchange sameday")
+      if (.not. sd_same) sd_prop = .false.
       select case (trim(sd_plant))
       case ("second_push")
         if (sd_same) call coupler_fatal("mf6_sameday.con: plant second_push needs exchange lagged")
@@ -1806,10 +1874,17 @@
           end do
         end if
       end if
-      write (sd_mode,'(a,a,a,a,a,i0,a,i0,a,es9.3,a,es9.3,a,i0,a,i0,a,a,a,a)') " MF6 COUPLER: same-day ON, mf6_sameday.con sha256 ", &
+      if (sd_mean_from < 0) then
+        mftxt = "auto"
+      else
+        write (mftxt,'(i0)') sd_mean_from
+      end if
+      write (sd_mode,'(a,a,a,a,a,i0,a,i0,a,es9.3,a,es9.3,a,i0,a,i0,a,a,a,a,a,i0,a,i0,a,a,a,a)') &
+        " MF6 COUPLER: same-day ON, mf6_sameday.con sha256 ", &
         hx, ", exchange ", merge("sameday", "lagged ", sd_same), ", phases ", merge(2, 1, sd_two), ", trials ", sd_trials, &
         ", tol_rel ", sd_tol_rel, ", tol_abs ", sd_tol_abs, " m3, max_sweeps ", sd_cap, ", wait_s ", sd_wait, &
-        ", plant ", trim(sd_plant), ", MODFLOW 6 ", trim(ver)
+        ", mean_from ", trim(mftxt), ", trial_rule ", merge("share", "plain", sd_prop), ", trace_from ", sd_trace_from, &
+        ", trace_day ", sd_trace_day, ", plant ", trim(sd_plant), ", MODFLOW 6 ", trim(ver)
       write (*,'(a)') trim(sd_mode)
       end subroutine sameday_mode_line
 
@@ -1956,13 +2031,22 @@
       allocate (sd_hin_new(size(drv_hin)), sd_hin_push(size(drv_hin)))
       sd_hin_new = 0.0_c_double; sd_hin_push = 0.0_c_double
       allocate (sd_bf_old(0:max_gis)); sd_bf_old = 0.0_c_double
+      allocate (sd_gain(0:max_gis), sd_loss(0:max_gis), sd_supply(0:max_gis), sd_share(0:max_gis), sd_shared(0:max_gis))
+      sd_gain = 0.0_c_double; sd_loss = 0.0_c_double; sd_supply = 0.0_c_double; sd_share = 1.0_c_double
+      sd_shared = .false.
       cb_record = .not. sd_same
       call sd_day_reset
+      !! mean_from auto: the first sweeps push the newest trial whole, for as many sweeps as the longest chain of D is
+      !! long, plus 2. Under the share rule a channel SFR dried passes water on only after SFR has been given the new
+      !! inflow, so a chain that wets opens one level a sweep; a mean before that would halve each step of it. Whether
+      !! the mean is needed at all is not known: smoke s2 (volume trials, the mean from sweep 20) did not close its day 3
+      !! in 200 sweeps, and the heads move every sweep, so no count of sweeps is a bound.
+      if (sd_mean_from < 0) sd_mean_from = sd_levels + 2
 
-      write (msg,'(10(a,i0))') " MF6 COUPLER: same-day set D holds ", sd_nd, " of ", &
+      write (msg,'(11(a,i0))') " MF6 COUPLER: same-day set D holds ", sd_nd, " of ", &
         sp_ob%objs, " objects (", ncha, " channels, ", nres, " reservoirs, ", noth, " other), longest chain ", sd_levels, &
         "; solutions ", sd_nsol, ", flow MXITER ", sd_mxiter(1), ", sweep cap ", sd_cap, "; inflow values per trial ", &
-        size(drv_hin)
+        size(drv_hin), "; mean rule after sweep ", sd_mean_from
       if (ndrop > 0) write (msg(len_trim(msg)+1:),'(a,i0)') "; PLANTED: left out of D the channel with gis ", sd_drop_gis
       write (*,'(a)') trim(msg)
       open (newunit=sd_iu, file="mf6_sameday.out", status="replace", action="write")
@@ -1974,6 +2058,27 @@
         "change of a channel's inflow at the loop's end and its channel; nval ndiff = inflow values compared between the " // &
         "committed pass and the last trial, and how many differ)"
       flush (sd_iu)
+      if (sd_same) then
+        !! one row per test of the loop: what the day's row cannot show is how the change fell from sweep to sweep
+        open (newunit=sd_sw_iu, file="mf6_sameday_sweeps.out", status="replace", action="write")
+        write (sd_sw_iu,'(a)') "day sweep trials conv mean dmax_m3 dmax_gis nout kind   (Q1167, per test of the " // &
+          "exchange loop: sweep = " // &
+          "flow outer iterations so far this day; conv = MF6's converged flag of the last one; mean = 1 if the last push " // &
+          "was a mean; dmax_m3 dmax_gis = the largest change of a channel's inflow between the newest trial and the last " // &
+          "push, and its channel; nout = driven channels outside the tolerance; kind = the trial tested: 0 under the " // &
+          "share rule, 1 applying the volume, 2 the confirming trial that applies the volume after a share trial passed)"
+        flush (sd_sw_iu)
+        if (sd_trace_from > 0) then
+          open (newunit=sd_tr_iu, file="mf6_sameday_trace.out", status="replace", action="write")
+          write (sd_tr_iu,'(a)') "day sweep kind gis trial_m3 pushed_m3 change_m3 bf_m3 bf_prev_m3 gain_m3 loss_m3 share   " // &
+            "(Q1167, per test of the exchange loop from the trace's first sweep and day on, one row for each driven " // &
+            "channel outside the tolerance or whose exchange moved since the test before: trial = its inflow in the " // &
+            "newest trial; pushed = the inflow MF6 last used; change = the sum over its sources of |trial - pushed|; " // &
+            "bf, bf_prev = SFR's exchange under which the newest trial and the one before ran; gain, loss, share = " // &
+            "SFR's gains and losses in its reaches in the newest flow iteration and the share of its water passed on)"
+          flush (sd_tr_iu)
+        end if
+      end if
       end subroutine sameday_setup
 
       !! ================================================================
@@ -2054,7 +2159,7 @@
       use ifport, only : chdir          !! gfortran provides CHDIR as a GNU intrinsic
 #endif
       implicit none
-      integer :: istat, ios, k, nit, cv, gmax
+      integer :: istat, ios, k, nit, cv, gmax, meanpush, kind
       integer(c_int) :: one, conv
       real(c_double) :: tnow, tprev, tday, dt0, dmax
       logical :: within, pushed
@@ -2080,30 +2185,46 @@
         one = 1_c_int
         ios = p_prepare_solve(one)
         if (ios /= 0) call coupler_fatal("same-day: MF6 prepare_solve failed for solution 1")
-        conv = 0_c_int; pushed = .false.; dmax = 0.0_c_double; gmax = -1
+        conv = 0_c_int; pushed = .false.; dmax = 0.0_c_double; gmax = -1; meanpush = 0
+        sd_d_plain = .not. sd_prop
         do
           !! a trial of phase 2 under the exchange now in bf_chan (yesterday's before the first solve)
+          kind = merge(1, 0, sd_d_plain)
+          sd_share_now = .not. sd_d_plain
           call run_trial (mf6_daycount)
+          sd_share_now = .false.
           if (pushed) then
             call inflow_change (sd_hin_new, sd_hin_push, dmax, gmax, within)
-            if (conv == 1_c_int .and. within) exit
+            call sweep_record (int(conv), meanpush, kind, dmax, gmax)
+            if (conv == 1_c_int .and. within) then
+              if (kind == 1) exit             !! a trial that applied the volume: the committed pass replays it
+              !! a share trial passed: the trial that applies the volume under the same exchange decides. It is the
+              !! day's last trial if it passes; if not, the day's remaining trials apply the volume and this one is pushed
+              call run_trial (mf6_daycount)
+              call inflow_change (sd_hin_new, sd_hin_push, dmax, gmax, within)
+              call sweep_record (int(conv), meanpush, 2, dmax, gmax)
+              if (within) exit
+              sd_d_plain = .true.
+            end if
           end if
           if (sd_d_sweeps >= sd_cap) then
             ios = p_finalize_solve(one)         !! MF6 writes its own lines for the step first
             sd_d_it(1) = sd_d_sweeps; sd_d_cv(1) = 0; sd_d_dmax = dmax; sd_d_gmax = gmax
-            call sd_write_row
-            write (msg,'(a,i0,a,i0,a,i0,a,es12.5,a,i0)') "same-day: coupled day ", mf6_daycount, &
+            write (msg,'(a,i0,a,i0,a,i0,a,es12.5,a,i0,a,i0,a)') "same-day: coupled day ", mf6_daycount, &
               ", solution 1: the exchange loop did not close in ", sd_d_sweeps, " sweeps (MF6 converged flag ", int(conv), &
-              "; largest inflow change ", dmax, " m3 at the channel with gis ", gmax
-            call coupler_fatal(trim(msg)//")")
+              "; largest inflow change ", dmax, " m3 at the channel with gis ", gmax, "; channels outside the tolerance ", &
+              sd_d_nout, ")"
+            call sd_write_row                   !! after the message: the row's writer clears the day's counts
+            call coupler_fatal(trim(msg))
           end if
-          if (pushed .and. sd_d_sweeps >= 20) then
-            !! a channel that flips between dry and wet does not settle: from here the push is the mean of the newest trial
-            !! and the inflows MF6 last used (under-relaxation by one half). The loop's test is the same either way.
+          if (pushed .and. sd_mean_from > 0 .and. sd_d_sweeps >= sd_mean_from) then
+            !! a day not closed in the longest chain's length: from here the push is the mean of the newest trial and the
+            !! inflows MF6 last used (under-relaxation by one half). The loop's test is the same either way.
             sd_hin_push(:) = 0.5_c_double * (sd_hin_new(:) + sd_hin_push(:))
-            sd_d_mean = 1
+            sd_d_mean = 1; meanpush = 1
           else
             sd_hin_push(:) = sd_hin_new(:)
+            meanpush = 0
           end if
           call drive_apply (sd_hin_push, .false.)
           sd_d_sweeps = sd_d_sweeps + 1
@@ -2242,14 +2363,16 @@
       logical, intent(out) :: within
       integer :: k, g, j
       real(c_double) :: d, s
-      within = .true.; dmax = 0.0_c_double; gmax = -1
+      within = .true.; dmax = 0.0_c_double; gmax = -1; sd_d_nout = 0
       do k = 1, n_order
         g = drv_order(k)
         d = 0.0_c_double; s = 0.0_c_double
         do j = drv_inptr(g), drv_inptr(g + 1) - 1
           d = d + abs(a(j) - b(j)); s = s + abs(b(j))
         end do
-        if (.not. (d <= sd_tol_rel * s + sd_tol_abs)) within = .false.      !! a NaN is not within
+        if (.not. (d <= sd_tol_rel * s + sd_tol_abs)) then                  !! a NaN is not within
+          within = .false.; sd_d_nout = sd_d_nout + 1
+        end if
         if (d > dmax .or. gmax < 0) then
           dmax = d; gmax = g
         end if
@@ -2258,15 +2381,77 @@
 
       !! ================================================================
       subroutine pull_exchange
-      !! Q1167: bf_chan from SFR's GWFLOW as pull_baseflow sets it, and nothing else (no totals, no carry-back weights)
+      !! Q1167: bf_chan from SFR's GWFLOW as pull_baseflow sets it, and nothing else (no totals, no carry-back weights).
+      !! With it, for the share rule: per driven channel SFR's gains and its losses apart, the inflow this iteration was
+      !! given (the drive injects every source but an aquifer's), and the share of the channel's water SFR passed on.
+      use hydrograph_module, only : ob
       implicit none
-      integer :: e, r
-      bf_chan = 0.0_c_double
+      integer :: e, r, k, g, iob, in
+      real(c_double) :: q, sup
+      bf_chan = 0.0_c_double; sd_gain = 0.0_c_double; sd_loss = 0.0_c_double
       do e = 1, n_bf
         r = bf_reach(e)
-        if (r >= 0 .and. r < n_sfr) bf_chan(bf_gis(e)) = bf_chan(bf_gis(e)) + (-gwf_arr(r+1))
+        if (r >= 0 .and. r < n_sfr) then
+          q = -gwf_arr(r+1)
+          bf_chan(bf_gis(e)) = bf_chan(bf_gis(e)) + q
+          if (q > 0.0_c_double) then
+            sd_gain(bf_gis(e)) = sd_gain(bf_gis(e)) + q
+          else
+            sd_loss(bf_gis(e)) = sd_loss(bf_gis(e)) - q
+          end if
+        end if
+      end do
+      sd_supply = 0.0_c_double; sd_share = 1.0_c_double; sd_shared = .false.
+      do k = 1, n_order
+        g = drv_order(k); iob = gis_ob(g)
+        if (iob <= 0) cycle
+        sup = 0.0_c_double
+        do in = 1, ob(iob)%rcv_tot
+          if (ob(iob)%obtyp_in(in) == "aqu") cycle
+          sup = sup + sd_hin_push(drv_inptr(g) + in - 1)
+        end do
+        sd_supply(g) = sup
+        q = sup + sd_gain(g)
+        if (q > 0.0_c_double) sd_share(g) = min(1.0_c_double, max(0.0_c_double, (q - sd_loss(g)) / q))
+        sd_shared(g) = .true.
       end do
       end subroutine pull_exchange
+
+      !! ================================================================
+      subroutine sweep_record (cv, meanpush, kind, dmax, gmax)
+      !! Q1167: one row of mf6_sameday_sweeps.out for a test of the loop; and, from sweep sd_trace_from of a day on, the
+      !! rows of mf6_sameday_trace.out: each driven channel outside the tolerance or whose exchange moved since the
+      !! test before. Written by the parent only.
+      implicit none
+      integer, intent(in) :: cv, meanpush, kind, gmax
+      real(c_double), intent(in) :: dmax
+      integer :: k, g, j
+      real(c_double) :: d, s, t
+      if (sd_sw_iu /= 0) then
+        write (sd_sw_iu,'(i0,4(1x,i0),1x,es16.8,3(1x,i0))') mf6_daycount, sd_d_sweeps, sd_d_trials, cv, meanpush, dmax, &
+          gmax, sd_d_nout, kind
+        flush (sd_sw_iu)
+      end if
+      if (sd_tr_iu == 0 .or. sd_d_sweeps < sd_trace_from .or. mf6_daycount < sd_trace_day) return
+      if (sd_tr_rows >= sd_tr_max) return
+      do k = 1, n_order
+        g = drv_order(k)
+        d = 0.0_c_double; s = 0.0_c_double; t = 0.0_c_double
+        do j = drv_inptr(g), drv_inptr(g + 1) - 1
+          d = d + abs(sd_hin_new(j) - sd_hin_push(j)); s = s + abs(sd_hin_push(j)); t = t + sd_hin_new(j)
+        end do
+        if (d <= sd_tol_rel * s + sd_tol_abs .and. &
+            abs(bf_chan(g) - sd_bf_old(g)) <= sd_tol_rel * abs(bf_chan(g)) + sd_tol_abs) cycle
+        write (sd_tr_iu,'(i0,3(1x,i0),8(1x,es13.6))') mf6_daycount, sd_d_sweeps, kind, g, t, s, d, bf_chan(g), &
+          sd_bf_old(g), sd_gain(g), sd_loss(g), sd_share(g)
+        sd_tr_rows = sd_tr_rows + 1
+        if (sd_tr_rows >= sd_tr_max) then
+          write (sd_tr_iu,'(a,i0,a)') "TRACE STOPPED at ", sd_tr_max, " rows"
+          exit
+        end if
+      end do
+      flush (sd_tr_iu)
+      end subroutine sweep_record
 
       !! ================================================================
       subroutine drive_apply (v, record)
@@ -2358,7 +2543,7 @@
 
       subroutine sd_day_reset
       implicit none
-      sd_d_sweeps = 0; sd_d_trials = 0; sd_d_mean = 0; sd_d_gmax = -1; sd_d_nval = 0; sd_d_ndiff = 0
+      sd_d_sweeps = 0; sd_d_trials = 0; sd_d_mean = 0; sd_d_gmax = -1; sd_d_nval = 0; sd_d_ndiff = 0; sd_d_nout = 0
       sd_d_it(:) = 0; sd_d_cv(:) = -1; sd_d_dmax = 0.0_c_double
       end subroutine sd_day_reset
 

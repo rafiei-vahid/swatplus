@@ -21,7 +21,7 @@
       use maximum_data_module
       use pfas_module, only : npfas
       use pfas_cha_module, only : pfas_src_load, pfdiag_src
-      use mf6_coupler, only : mf6_baseflow_active, mf6_channel_baseflow, &
+      use mf6_coupler, only : mf6_baseflow_active, mf6_channel_exchange, mf6_sameday_exchange, &
                               mf6_pfas_disch_active, mf6_channel_pfas, mf6_pfas_compound, &
                               mf6_note_unmet
 
@@ -141,12 +141,18 @@
       !! is not taken. A loss larger than the channel's water is floored at 0
       !! and the unmet part is carried back to MF6 (mf6_coupler carry_back_unmet).
       if (mf6_baseflow_active()) then
-        aqu_inflo = real(mf6_channel_baseflow(int(ob(icmd)%gis_id)))   !m3/day, +ve=gain
+        !! Q1167: mf6_channel_exchange is mf6_channel_baseflow outside a same-day trial under the share rule
+        aqu_inflo = real(mf6_channel_exchange(int(ob(icmd)%gis_id), ht1%flo))   !m3/day, +ve=gain
         chsd_d(ich)%aqu_in = aqu_inflo / 86400.
         chsd_d(ich)%aqu_in_mm = aqu_inflo / (10. * ob(icmd)%area_ha)
         if (ht1%flo > 1.e-6 .and. aqu_inflo > 0.) then
           rto = aqu_inflo / ht1%flo
           ob(icmd)%tsin(:) = (1. + rto) * ob(icmd)%tsin(:)
+        else if (aqu_inflo > 0. .and. mf6_sameday_exchange()) then
+          !! Q1167, exchange sameday only: a channel with no inflow of its own takes MF6's gain too, spread evenly over
+          !! the day's steps. Without this the routing adds none of it (ch_rtmusk adds the share tsin / ht1%flo of ht1),
+          !! so the channel's water jumps as its inflow crosses 1.e-6 m3; the same-day loop cannot close across a jump.
+          ob(icmd)%tsin(:) = ob(icmd)%tsin(:) + aqu_inflo / real(size(ob(icmd)%tsin))
         end if
         ht1%flo = ht1%flo + aqu_inflo          !! +ve adds baseflow, -ve seepage
         !! the channel cannot carry negative flow; the part of MF6's loss it could not supply

@@ -30,7 +30,7 @@
       use recall_module
       use water_allocation_module
       use command_wave_module
-      use mf6_coupler, only : mf6_drive_capture
+      use mf6_coupler, only : mf6_drive_capture, mf6_sameday_two_phase, mf6_sameday_between
 !$    use omp_lib
       implicit none
       
@@ -88,6 +88,11 @@
       integer :: lv2 !swatplus_perf: inner level index within a fused narrow run
       integer, parameter :: narrow_thr = 1 !swatplus_perf: fuse levels with <= this many objects (width-1 main stem: no parallelism to lose)
       external :: command_object
+      interface
+        subroutine command_phase (iphase)
+          integer, intent(in) :: iphase
+        end subroutine command_phase
+      end interface
 
       icmd = sp_ob1%objs
       wallo(:)%trn_cur = 1
@@ -129,7 +134,16 @@
       end if
       if (routing_serial) use_objwave = .false.
 
-      if (use_objwave) then
+      if (mf6_sameday_two_phase()) then
+        !! Q1167 (same-day SWAT+ and MODFLOW 6): the day's objects in two phases, each in command order. Phase 1 runs every
+        !! object that no coupled channel feeds; between the phases the coupler solves MODFLOW 6 for THIS day (or, with the
+        !! lagged exchange of the identity arms, does nothing or runs discarded trials); phase 2 runs the coupled channels
+        !! and everything downstream of one. The mode is refused at start with more than one thread, water or manure
+        !! allocation, or gwflow, so the walk below is the serial walk of the last branch, split in two.
+        call command_phase (1)
+        call mf6_sameday_between (command_phase)
+        call command_phase (2)
+      else if (use_objwave) then
         !! swatplus_perf: ONE parallel region for the whole day, not one per level.
         !! The team is forked once; each WIDE level is an !$omp do whose implicit barrier
         !! enforces level-ordering (downstream waits for upstream). This removes the

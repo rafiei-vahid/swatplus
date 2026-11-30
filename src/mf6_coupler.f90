@@ -37,6 +37,7 @@
       public :: mf6_pfas_disch_active, mf6_channel_pfas, mf6_pfas_compound
       public :: mf6_withhold_aquifer, mf6_note_unmet
       public :: mf6_drive_capture
+      public :: mf6_sameday_two_phase, mf6_sameday_phase2, mf6_sameday_between
 
       logical :: mf6_active = .false.    !! set .true. once MF6 is initialized
       character(len=256) :: mf6_ws = "." !! MF6 workspace (relative to TxtInOut)
@@ -88,6 +89,28 @@
           character(kind=c_char), intent(in) :: addr(*)
           type(c_ptr), intent(inout) :: ptr
         end function
+        !! Q1167: XMI's solve-level entry points. MF6 declares every one of these arguments by reference.
+        integer(c_int) function bmi_cnt(n) bind(c)   !! get_subcomponent_count(count)
+          import :: c_int
+          integer(c_int), intent(out) :: n
+        end function
+        integer(c_int) function bmi_sol(i) bind(c)   !! prepare_solve(idx), finalize_solve(idx)
+          import :: c_int
+          integer(c_int), intent(in) :: i
+        end function
+        integer(c_int) function bmi_slv(i, conv) bind(c)   !! solve(idx, has_converged)
+          import :: c_int
+          integer(c_int), intent(in) :: i
+          integer(c_int), intent(out) :: conv
+        end function
+        integer(c_int) function bmi_str(s) bind(c)   !! get_version(text)
+          import :: c_int, c_char
+          character(kind=c_char), intent(inout) :: s(*)
+        end function
+        !! Q1167: the object walk of one phase, passed in by command (the coupler cannot call command's own code)
+        subroutine sd_walk_if (iphase)
+          integer, intent(in) :: iphase
+        end subroutine
       end interface
 
       procedure(bmi_noarg), pointer :: p_initialize => null()
@@ -101,6 +124,11 @@
       procedure(bmi_noarg), pointer :: p_finalize_time_step => null()
       procedure(bmi_getptr),pointer :: p_get_value_ptr_double => null()
       procedure(bmi_getptr),pointer :: p_get_value_ptr_int => null()
+      !! Q1167: bound only when mf6_sameday.con is present
+      procedure(bmi_cnt),   pointer :: p_get_subcomponent_count => null()
+      procedure(bmi_sol),   pointer :: p_prepare_solve => null()
+      procedure(bmi_slv),   pointer :: p_solve => null()
+      procedure(bmi_sol),   pointer :: p_finalize_solve => null()
 
       !! ---- recharge down-coupling (M2): area-weighted HRU -> MF6 cell map --
       integer :: n_map = 0          !! number of (cell,hru) overlap entries
@@ -182,6 +210,51 @@
       integer :: drv_raindays = 0, drv_fallback = 0
       logical :: drv_have_map = .false.
       character(len=200) :: drv_mode = ""               !! the run's mode line: printed once, and first in mf6_drive.out
+      logical :: drv_record = .true.                     !! Q1167: .false. while the same-day loop pushes a trial's inflows
+      logical :: cb_record = .true.                      !! Q1167: .false. in same-day mode, where the day's floor rows are written at day end
+
+      !! ---- Q1167 (TWO-WAY-SAME-DAY): SFR's exchange of day d is applied to the SWAT+ channels on day d ----
+      !! On exactly when mf6_sameday.con is present (beside mf6_drive.map and mf6_baseflow.map); without it every line below is
+      !! skipped and MF6 is stepped by do_time_step as before. With it MF6 is stepped by prepare_solve / solve / finalize_solve.
+      !! exchange = sameday: command runs the objects outside D (every coupled channel and all that lies downstream), then the
+      !! coupled solve (mf6_sameday_between), then the objects in D with the exchange of this day. Inside the flow solve, each
+      !! outer iteration is fed the channel inflows of a TRIAL routing pass run under the exchange of the iteration before, in a
+      !! forked copy of the process (module mf6_trial); the loop ends when MF6 has converged and no channel's inflow moved by more
+      !! than the tolerance. exchange = lagged keeps yesterday's exchange and exists for the identity rows (I1 to I3).
+      !! Design: documents/ops/two-way-same-day-2026-11-30/DESIGN.md (SWATGenX repo), sections 4 to 7 and 11.
+      logical :: sd_on = .false.         !! mf6_sameday.con is present
+      logical :: sd_same = .false.       !! exchange = sameday
+      logical :: sd_two = .false.        !! phases = 2
+      integer :: sd_trials = 0           !! exchange = lagged: discarded trials a day (row I3)
+      real(c_double) :: sd_tol_rel = 1.0e-6_c_double     !! loop tolerance: this share of the channel's inflow ...
+      real(c_double) :: sd_tol_abs = 1.0e-3_c_double     !! ... plus this many m3 per channel-day
+      integer :: sd_cap = 200            !! most sweeps a day (also capped by the flow solution's MXITER)
+      integer :: sd_wait = 600           !! seconds the parent waits for one trial child
+      character(len=16) :: sd_plant = "none"             !! a planted fault for an acceptance row's control; named in the mode line
+      character(len=600) :: sd_mode = ""                 !! the mode line: printed once, and first in mf6_sameday.out
+      integer :: sd_nsol = 0                             !! MF6's number of solutions
+      integer, allocatable :: sd_mxiter(:)               !! each solution's cap on outer iterations (MXITER)
+      logical, allocatable :: sd_in_d(:)                 !! (1:objects) the object is in D: it runs in phase 2
+      integer :: sd_drop_gis = -1                        !! plant drop_channel: the coupled channel left out of D
+      procedure(sd_walk_if), pointer :: sd_walk => null()
+      logical :: sd_trial = .false.      !! a trial pass is running (in a child; in this process only under plant inproc_trial)
+      logical :: sd_in_solve = .false.   !! the coupled solve is open: cwd is the MF6 workspace and FP halting is off
+      logical :: sd_halt(5) = .false.
+      character(len=256) :: sd_cwd0 = ""
+      logical :: sd_day_open = .false.   !! this day's coupled solve ran (MF6 had not reached its end time)
+      real(c_double), allocatable :: sd_hin_new(:)       !! inflows returned by the newest trial (the slots of drv_hin)
+      real(c_double), allocatable :: sd_hin_push(:)      !! inflows last pushed to SFR
+      real(c_double), allocatable :: sd_bf_old(:)        !! (0:max_gis) the exchange the next-to-last trial ran under
+      integer :: sd_iu = 0                               !! mf6_sameday.out; NEWUNIT is NEGATIVE, 0 = not open
+      !! the day's record
+      integer :: sd_d_sweeps = 0, sd_d_trials = 0, sd_d_mean = 0, sd_d_gmax = -1, sd_d_nval = 0, sd_d_ndiff = 0
+      integer :: sd_d_it(2) = 0, sd_d_cv(2) = -1
+      real(c_double) :: sd_d_dmax = 0.0_c_double
+      !! the run's totals
+      integer :: sd_days = 0, sd_tot_sweeps = 0, sd_max_sweeps = 0, sd_tot_trials = 0, sd_tot_ndiff = 0, sd_meandays = 0
+      integer :: sd_nd = 0, sd_levels = 0
+      integer(c_long_long) :: sd_tot_nval = 0
+      real(c_double) :: sd_tnow = 0.0_c_double
 
       !! ---- PFAS down-coupling (M4b): SWAT+ leaching -> GWT SRC mass source --
       integer :: n_leach = 0        !! number of HRU->SRC-cell leaching links
@@ -281,6 +354,8 @@
       write (*,'(a)')      " MF6 COUPLER: active (daily SWAT+ <-> MODFLOW 6)"
       !! Q1137: the run states its SFR drive mode itself, as the coupler's first line (the switch is a file's presence)
       call drive_mode_line
+      !! Q1167: and its same-day mode (the switch is the presence of mf6_sameday.con)
+      call sameday_mode_line
       write (*,'(a,a)')    "   workspace   : ", trim(mf6_ws)
       write (*,'(a,i0,a,i0,a)') "   cadence     : flow=", gwf_cadence, &
                                 " d, transport=", gwt_cadence, " d"
@@ -296,6 +371,8 @@
       call mf6_pfas_disch_setup
       !! --- Q1137: SWAT+ drives SFR's inflows (mf6_drive.map), or check that the deck was not cut without its map ---
       call mf6_drive_setup
+      !! --- Q1167: same-day mode: its named refusals, the solve-level entry points, the set D, mf6_sameday.out ---
+      call sameday_setup
       !! --- Q1144: the per-day MF6 clock record ---
       open (newunit=clk_iu, file="mf6_clock.out", status="replace", action="write")
       write (clk_iu,'(a)') "day t_before t_after nsub   (Q1144: MF6 time at the start and end of each coupled day; MF6 time steps it took)"
@@ -432,6 +509,11 @@
       character(len=256) :: cwd0
 
       if (.not. mf6_active) return
+      if (sd_same) then
+        !! Q1167: the coupled solve of this day ran inside command, between the object phases (mf6_sameday_between)
+        call sameday_close_day
+        return
+      end if
       mf6_daycount = mf6_daycount + 1
       if (mod(mf6_daycount, gwf_cadence) /= 0) return
 
@@ -472,10 +554,15 @@
             if (src_ready) src_arr(1:n_src) = src_day(:)
             if (drv_ready) call push_drive(.false.)
           end if
-          ios = p_do_time_step()
-          if (ios /= 0) then
-            write (*,*) "MF6 COUPLER: do_time_step failed day ", mf6_daycount, " status ", ios
-            call coupler_fatal("MF6 do_time_step failed on a coupled day")
+          if (sd_on) then
+            !! Q1167: the same step by prepare_solve / solve / finalize_solve; a solution that does not converge is a named stop
+            call xmi_step_solutions
+          else
+            ios = p_do_time_step()
+            if (ios /= 0) then
+              write (*,*) "MF6 COUPLER: do_time_step failed day ", mf6_daycount, " status ", ios
+              call coupler_fatal("MF6 do_time_step failed on a coupled day")
+            end if
           end if
           ios = p_finalize_time_step()
           if (ios /= 0) then
@@ -489,6 +576,8 @@
             "MF6 clock did not advance within a coupled day")
           if (tnow > tday + 1.0e-6_c_double) call clock_stop(tprev, tnow, tday, nsub, &
             "MF6 clock overshot the SWAT+ day end (an MF6 time step is longer than the coupling step)")
+          if (sd_on .and. tnow < tday - 1.0e-6_c_double) call clock_stop(tprev, tnow, tday, nsub, &
+            "same-day stepping: MF6 took a time step shorter than the coupled day (NSTP above 1 and ATS are refused)")
           if (nsub == 1 .and. tnow >= tday - 1.0e-6_c_double) then
             !! the whole day in ONE MF6 step: the pulls are today's, unchanged
             if (bf_ready) call pull_baseflow      !! aggregate MF6 SFR baseflow -> channels
@@ -517,10 +606,19 @@
           write (clk_iu,'(i0,1x,f18.8,1x,f18.8,1x,i0)') mf6_daycount, tprev, tnow, nsub
           flush (clk_iu)
         end if
+        if (sd_on) call sd_write_row          !! Q1167: the day's record (lagged exchange: no sweeps)
       end if
       call fpe_restore(halt_save)
       istat = chdir(trim(cwd0))
 
+      call year_line(tnow)
+      end subroutine mf6_coupler_step
+
+      !! ================================================================
+      subroutine year_line(tnow)
+      !! the coupler's progress lines, once every 365 coupled days
+      implicit none
+      real(c_double), intent(in) :: tnow
       if (mod(mf6_daycount, 365) == 0) then
         write (*,'(a,i0,a,f9.1)') " MF6 COUPLER: engine day ", mf6_daycount, &
           "  MF6 t(d)=", tnow
@@ -533,7 +631,7 @@
         if (pdis_ready) write (*,'(a,es11.3,a)') &
           "   cum PFAS discharged to streams = ", pfas_disch_cum, " (kg)"
       end if
-      end subroutine mf6_coupler_step
+      end subroutine year_line
 
       !! ================================================================
       subroutine push_recharge
@@ -831,6 +929,14 @@
           " m3 away from the length split; length fallback pair-days ", drv_fallback, "; days with SFR RAIN /= 0 ", drv_raindays
         if (drv_iu /= 0) close (drv_iu)
       end if
+      if (sd_on) then
+        !! Q1167: each total checks against mf6_sameday.out
+        write (*,'(a,i0,a,i0,a,i0,a,i0,a,i0)') "   same-day: days recorded ", sd_days, "; sweeps ", sd_tot_sweeps, &
+          ", most in one day ", sd_max_sweeps, "; trials ", sd_tot_trials, "; days under the mean rule ", sd_meandays
+        write (*,'(a,i0,a,i0)') "   same-day: inflow values compared between the committed pass and the last trial ", &
+          sd_tot_nval, ", differing ", sd_tot_ndiff
+        if (sd_iu /= 0) close (sd_iu)
+      end if
       if (src_ready) write (*,'(a,es12.4,a)') &
         "   PFAS loaded to aquifer    = ", pfas_src_cum, " ug"
       if (pdis_ready) write (*,'(a,es12.4,a)') &
@@ -905,7 +1011,7 @@
       real(c_double) :: tot, v
       do g = 0, max_gis
         if (unmet_chan(g) <= 0.0_c_double) cycle
-        if (cb_iu /= 0) write (cb_iu,'(i0,1x,i0,1x,es16.8)') mf6_daycount, g, unmet_chan(g)
+        if (cb_iu /= 0 .and. cb_record) write (cb_iu,'(i0,1x,i0,1x,es16.8)') mf6_daycount, g, unmet_chan(g)
         tot = 0.0_c_double
         do e = 1, n_bf
           r = bf_reach(e)
@@ -945,6 +1051,7 @@
       implicit none
       integer, intent(in) :: gis
       real, intent(in) :: vol
+      if (sd_trial) return                     !! Q1167: a trial pass records nothing
       if (allocated(unmet_chan)) then
         if (gis >= 0 .and. gis <= max_gis) unmet_chan(gis) = unmet_chan(gis) + real(vol, c_double)
       end if
@@ -958,6 +1065,7 @@
       implicit none
       integer, intent(in) :: iobj
       real, intent(in) :: vol
+      if (sd_trial) return                     !! Q1167: a trial pass records nothing
       if (allocated(aq_withheld_ob)) then
         if (iobj >= 1 .and. iobj <= size(aq_withheld_ob)) &
           aq_withheld_ob(iobj) = aq_withheld_ob(iobj) + real(vol, c_double)
@@ -1005,19 +1113,32 @@
       !! Q1137: keep each driven channel's inflow hydrographs of the day (m3), called from command before hydin_output, which
       !! adds ob%hin_d to the monthly total and ZEROES it. The coupler steps MF6 after command returns, so reading ob%hin_d there
       !! reads 0 for every channel (found by the smoke: day 1 injected nothing, DESIGN.txt Addendum 5). No-op without the drive.
+      implicit none
+      if (.not. drv_ready) return
+      call drive_capture_into (drv_hin)
+      if (sd_same) then
+        drv_capday = mf6_daycount                      !! Q1167: the coupled solve counted this day before phase 2 ran
+      else
+        drv_capday = mf6_daycount + 1                  !! mf6_coupler_step counts this day when it runs, after command
+      end if
+      end subroutine mf6_drive_capture
+
+      !! ================================================================
+      subroutine drive_capture_into (v)
+      !! the capture itself, into v (the slots of drv_hin). The same-day trial uses it too, so a trial and the committed pass
+      !! measure the same object (Q1167).
       use hydrograph_module, only : ob
       implicit none
+      real(c_double), intent(inout) :: v(:)
       integer :: k, g, iob, in
-      if (.not. drv_ready) return
       do k = 1, n_order
         g = drv_order(k); iob = gis_ob(g)
         if (iob == 0) cycle
         do in = 1, ob(iob)%rcv_tot
-          drv_hin(drv_inptr(g) + in - 1) = real(ob(iob)%hin_d(in)%flo, c_double)
+          v(drv_inptr(g) + in - 1) = real(ob(iob)%hin_d(in)%flo, c_double)
         end do
       end do
-      drv_capday = mf6_daycount + 1                    !! mf6_coupler_step counts this day when it runs, after command
-      end subroutine mf6_drive_capture
+      end subroutine drive_capture_into
 
       !! ================================================================
       subroutine drive_mode_line
@@ -1365,7 +1486,7 @@
       end if
       if (drv_capday /= mf6_daycount) call coupler_fatal( &
         "SFR drive: no inflow capture for this coupled day (mf6_drive_capture must run in command before hydin_output)")
-      if (any(drv_rain(1:n_sfr) /= 0.0_c_double)) drv_raindays = drv_raindays + 1
+      if (drv_record .and. any(drv_rain(1:n_sfr) /= 0.0_c_double)) drv_raindays = drv_raindays + 1
       drv_s(:) = 0.0_c_double
       do k = 1, size(drv_reach)
         drv_inflow(drv_reach(k)) = 0.0_c_double
@@ -1397,14 +1518,14 @@
                 lat = lat + q; tolat = tolat + q       !! SWAT+ links h -> g, SFR has no entry for it: lateral, and counted
                 cycle
               end if
-              if (ne > 1 .and. dyn .and. .not. (ssum > 0.0_c_double)) drv_fallback = drv_fallback + 1
+              if (drv_record .and. ne > 1 .and. dyn .and. .not. (ssum > 0.0_c_double)) drv_fallback = drv_fallback + 1
               do e = ent_ptr(g), ent_ptr(g + 1) - 1
                 if (ent_src(e) /= h) cycle
                 if (ne == 1) then
                   wd = 1.0_c_double
                 else if (ent_dyn(e) .and. ssum > 0.0_c_double) then
                   wd = drv_s(ent_exit(e)) / ssum
-                  drv_cum_moved = drv_cum_moved + 0.5_c_double * abs(wd - ent_w(e)) * q
+                  if (drv_record) drv_cum_moved = drv_cum_moved + 0.5_c_double * abs(wd - ent_w(e)) * q
                 else
                   wd = ent_w(e)
                 end if
@@ -1420,13 +1541,13 @@
           inj = inj + drv_inflow(r); ro = ro + drv_runoff(r)
           drv_s(drv_exit(r)) = drv_s(drv_exit(r)) + drv_inflow(r) + drv_runoff(r)
         end do
-        if (iob > 0) then
+        if (iob > 0 .and. drv_record) then
           if (drv_iu /= 0) write (drv_iu,'(i0,1x,i0,5(1x,es16.8))') mf6_daycount, g, swat, inj, ro, tolat, aqu
           drv_cum_swat = drv_cum_swat + swat; drv_cum_in = drv_cum_in + inj; drv_cum_ro = drv_cum_ro + ro
           drv_cum_tolat = drv_cum_tolat + tolat; drv_cum_aqu = drv_cum_aqu + aqu
         end if
       end do
-      if (drv_iu /= 0) flush (drv_iu)
+      if (drv_iu /= 0 .and. drv_record) flush (drv_iu)
       inflow_day(:) = drv_inflow(1:n_sfr)
       runoff_day(:) = drv_runoff(1:n_sfr)
       end subroutine push_drive
@@ -1563,6 +1684,684 @@
       end subroutine file_sha256
 
       !! ---- helpers --------------------------------------------------
+      !! ================================================================
+      !!  Q1167 (TWO-WAY-SAME-DAY)
+      !! ================================================================
+      subroutine sameday_mode_line
+      !! Q1167: read mf6_sameday.con and print the run's same-day mode once, after the SFR drive's line. The switch is the
+      !! file's presence, so the run says itself which side it ran on: ON names the file's sha256, every setting and the
+      !! MODFLOW 6 library's version; a planted fault is a setting and is named with the others. A key the reader does not
+      !! know, or a value outside its range, is a named stop.
+      !!   exchange   sameday | lagged     (default sameday)   lagged = yesterday's exchange, for the identity rows
+      !!   phases     2 | 1                (default 2)         1 = the engine's one-pass object order
+      !!   trials     0..9                 (default 0)         exchange lagged only: discarded trials a day (row I3)
+      !!   tol_rel    real >= 0            (default 1.0e-6)    the loop's tolerance: this share of a channel's inflow ...
+      !!   tol_abs    real >= 0            (default 1.0e-3)    ... plus this many m3 per channel-day
+      !!   max_sweeps 1..200               (default 200)       also capped by the flow solution's MXITER
+      !!   wait_s     1..3600              (default 600)       the parent's bound on one trial child
+      !!   plant      none | second_push | drop_channel | inproc_trial | replay_prev | child_open | child_write
+      use iso_fortran_env, only : int64
+      implicit none
+      character(len=64) :: hx, key, val
+      character(len=600) :: line
+      character(kind=c_char) :: cver(512)
+      character(len=60) :: ver
+      procedure(bmi_str), pointer :: p_get_version
+      type(c_funptr) :: fp
+      integer(int64) :: nb
+      integer :: iu, ios, ix, i
+      logical :: have
+      inquire (file="mf6_sameday.con", exist=have)
+      if (.not. have) then
+        sd_mode = " MF6 COUPLER: same-day OFF (no mf6_sameday.con)"
+        write (*,'(a)') trim(sd_mode)
+        return
+      end if
+      call file_sha256("mf6_sameday.con", hx, nb)
+      if (len_trim(hx) == 0) call coupler_fatal("mf6_sameday.con is present but cannot be read")
+      sd_on = .true.; sd_same = .true.; sd_two = .true.
+      open (newunit=iu, file="mf6_sameday.con", status="old", action="read")
+      do
+        read (iu,'(a)',iostat=ios) line
+        if (ios /= 0) exit
+        ix = index(line, "!")
+        if (ix > 0) line = line(:ix-1)
+        do i = 1, len(line)
+          if (line(i:i) == char(9)) line(i:i) = " "
+        end do
+        line = adjustl(line)
+        if (len_trim(line) == 0) cycle
+        ix = index(trim(line), " ")
+        if (ix == 0) call coupler_fatal("mf6_sameday.con: a key without a value: "//trim(line))
+        key = line(:ix-1)
+        line = adjustl(line(ix+1:))
+        ix = index(trim(line), " ")
+        if (ix > 0) call coupler_fatal("mf6_sameday.con: more than one value for key "//trim(key))
+        val = trim(line)
+        ios = 0
+        select case (trim(key))
+        case ("exchange")
+          if (val /= "sameday" .and. val /= "lagged") ios = 1
+          sd_same = (val == "sameday")
+        case ("phases")
+          if (val /= "1" .and. val /= "2") ios = 1
+          sd_two = (val == "2")
+        case ("trials")
+          read (val,*,iostat=ios) sd_trials
+          if (ios == 0 .and. (sd_trials < 0 .or. sd_trials > 9)) ios = 1
+        case ("tol_rel")
+          read (val,*,iostat=ios) sd_tol_rel
+          if (ios == 0 .and. .not. (sd_tol_rel >= 0.0_c_double)) ios = 1
+        case ("tol_abs")
+          read (val,*,iostat=ios) sd_tol_abs
+          if (ios == 0 .and. .not. (sd_tol_abs >= 0.0_c_double)) ios = 1
+        case ("max_sweeps")
+          read (val,*,iostat=ios) sd_cap
+          if (ios == 0 .and. (sd_cap < 1 .or. sd_cap > 200)) ios = 1
+        case ("wait_s")
+          read (val,*,iostat=ios) sd_wait
+          if (ios == 0 .and. (sd_wait < 1 .or. sd_wait > 3600)) ios = 1
+        case ("plant")
+          select case (trim(val))
+          case ("none", "second_push", "drop_channel", "inproc_trial", "replay_prev", "child_open", "child_write")
+            sd_plant = val(1:len(sd_plant))
+          case default
+            ios = 1
+          end select
+        case default
+          call coupler_fatal("mf6_sameday.con: unknown key "//trim(key))
+        end select
+        if (ios /= 0) call coupler_fatal("mf6_sameday.con: value not accepted for key "//trim(key)//": "//trim(val))
+      end do
+      close (iu)
+      !! settings that do not go together are refused: each planted fault belongs to one row's arm
+      if (sd_same .and. .not. sd_two) call coupler_fatal("mf6_sameday.con: exchange sameday needs phases 2")
+      if (sd_same .and. sd_trials /= 0) call coupler_fatal( &
+        "mf6_sameday.con: trials is for exchange lagged (the same-day loop runs its own trials)")
+      if (.not. sd_two .and. sd_trials /= 0) call coupler_fatal("mf6_sameday.con: trials needs phases 2")
+      select case (trim(sd_plant))
+      case ("second_push")
+        if (sd_same) call coupler_fatal("mf6_sameday.con: plant second_push needs exchange lagged")
+      case ("drop_channel")
+        if (sd_same .or. .not. sd_two) call coupler_fatal("mf6_sameday.con: plant drop_channel needs exchange lagged and phases 2")
+      case ("inproc_trial")
+        if (sd_same .or. sd_trials < 1) call coupler_fatal("mf6_sameday.con: plant inproc_trial needs exchange lagged and trials above 0")
+      case ("replay_prev")
+        if (.not. sd_same) call coupler_fatal("mf6_sameday.con: plant replay_prev needs exchange sameday")
+      case ("child_open", "child_write")
+        if (.not. sd_same .and. sd_trials < 1) call coupler_fatal( &
+          "mf6_sameday.con: plants child_open and child_write need a trial (exchange sameday, or trials above 0)")
+      end select
+      !! the library's own version text: the solve-level path differs between MODFLOW 6 versions
+      ver = "version not exported"
+      fp = c_dlsym(mf6_handle, "get_version"//c_null_char)
+      if (c_associated(fp)) then
+        call c_f_procpointer(fp, p_get_version)
+        cver = c_null_char
+        if (p_get_version(cver) == 0) then
+          ver = ""
+          do i = 1, min(len(ver), size(cver))
+            if (cver(i) == c_null_char) exit
+            ver(i:i) = cver(i)
+          end do
+        end if
+      end if
+      write (sd_mode,'(a,a,a,a,a,i0,a,i0,a,es9.3,a,es9.3,a,i0,a,i0,a,a,a,a)') " MF6 COUPLER: same-day ON, mf6_sameday.con sha256 ", &
+        hx, ", exchange ", merge("sameday", "lagged ", sd_same), ", phases ", merge(2, 1, sd_two), ", trials ", sd_trials, &
+        ", tol_rel ", sd_tol_rel, ", tol_abs ", sd_tol_abs, " m3, max_sweeps ", sd_cap, ", wait_s ", sd_wait, &
+        ", plant ", trim(sd_plant), ", MODFLOW 6 ", trim(ver)
+      write (*,'(a)') trim(sd_mode)
+      end subroutine sameday_mode_line
+
+      !! ================================================================
+      subroutine sameday_setup
+      !! Q1167: same-day mode's named refusals, MF6's solve-level entry points, the set D and mf6_sameday.out. Called at the
+      !! end of mf6_coupler_init; a no-op without mf6_sameday.con.
+      use hydrograph_module, only : ob, sp_ob, sp_ob1
+      use maximum_data_module, only : db_mx
+      use basin_module, only : bsn_cc
+      use mf6_trial, only : trial_threads
+!$    use omp_lib, only : omp_get_max_threads
+      implicit none
+      type(c_ptr) :: cp
+      integer(c_int), pointer :: iarr(:)
+      integer(c_int) :: nsol
+      integer, allocatable :: lev(:)
+      character(len=300) :: msg
+      character(len=64) :: addr
+      integer :: i, in, e, k, g, iob, ios, nthr, nper, inats, ncha, nres, noth, ndrop, ic
+      logical :: found, changed
+
+      if (.not. sd_on) return
+      if (.not. (drv_ready .and. bf_ready)) call coupler_fatal( &
+        "same-day: mf6_sameday.con needs mf6_drive.map and mf6_baseflow.map beside it")
+      if (gwf_cadence /= 1) call coupler_fatal("same-day: the flow cadence of mf6.con must be 1 day")
+      if (db_mx%wallo_db /= 0 .or. db_mx%mallo_db /= 0 .or. bsn_cc%gwflow /= 0) call coupler_fatal( &
+        "same-day: water allocation, manure allocation and gwflow are refused (with them the engine reorders no objects)")
+      nthr = 1
+!$    nthr = omp_get_max_threads()
+      if (nthr > 1) then
+        write (msg,'(a,i0,a)') "same-day: the run is set for ", nthr, " OpenMP threads; exactly 1 is required"
+        call coupler_fatal(trim(msg))
+      end if
+      nthr = trial_threads()
+      if (nthr /= 1) then
+        write (msg,'(a,i0,a)') "same-day: the process holds ", nthr, &
+          " threads; exactly 1 is required (-1 = the count could not be read)"
+        call coupler_fatal(trim(msg))
+      end if
+
+      !! --- MF6's solve-level entry points ---
+      if (.not. resolve_xmi()) call coupler_fatal( &
+        "same-day: the MF6 library does not export get_subcomponent_count, prepare_solve, solve and finalize_solve")
+      nsol = 0
+      ios = p_get_subcomponent_count(nsol)
+      if (ios /= 0 .or. nsol < 1) call coupler_fatal("same-day: MF6 reports no solution")
+      sd_nsol = int(nsol)
+      allocate (sd_mxiter(sd_nsol))
+      do i = 1, sd_nsol
+        write (addr,'(a,i0,a)') "SLN_", i, "/MXITER"
+        sd_mxiter(i) = mf6_int_scalar(trim(addr), found)
+        if (.not. found .or. sd_mxiter(i) < 1) call coupler_fatal("same-day: cannot read MF6 variable "//trim(addr))
+      end do
+      sd_cap = min(sd_cap, sd_mxiter(1))       !! MF6 sizes its per-iteration arrays by MXITER
+      if (trim(sd_plant) == "second_push" .and. sd_mxiter(1) < 2) call coupler_fatal( &
+        "same-day: plant second_push needs a flow MXITER above 1")
+
+      !! --- one MF6 time step per coupled day: no ATS, NSTP = 1 in every stress period ---
+      inats = mf6_int_scalar("TDIS/INATS", found)
+      if (.not. found) call coupler_fatal("same-day: cannot read MF6 variable TDIS/INATS")
+      if (inats > 0) call coupler_fatal("same-day: the simulation has an ATS file; one MF6 time step per day is required")
+      nper = mf6_int_scalar("TDIS/NPER", found)
+      if (.not. found .or. nper < 1) call coupler_fatal("same-day: cannot read MF6 variable TDIS/NPER")
+      cp = c_null_ptr
+      ios = p_get_value_ptr_int("TDIS/NSTP"//c_null_char, cp)
+      if (ios /= 0 .or. .not. c_associated(cp)) call coupler_fatal("same-day: cannot read MF6 variable TDIS/NSTP")
+      call c_f_pointer(cp, iarr, [nper])
+      if (any(iarr(1:nper) /= 1)) then
+        write (msg,'(a,i0,a,i0,a)') "same-day: ", count(iarr(1:nper) /= 1), " of ", nper, &
+          " stress periods have NSTP other than 1; one MF6 time step per day is required"
+        call coupler_fatal(trim(msg))
+      end if
+
+      !! --- the set D: every coupled channel (a reach of mf6_baseflow.map, or driven) and every object downstream of one ---
+      allocate (sd_in_d(sp_ob%objs)); sd_in_d = .false.
+      do e = 1, n_bf
+        g = bf_gis(e)
+        if (g < 0 .or. g > max_gis) cycle
+        if (gis_ob(g) > 0) sd_in_d(gis_ob(g)) = .true.
+      end do
+      do k = 1, n_order
+        if (gis_ob(drv_order(k)) > 0) sd_in_d(gis_ob(drv_order(k))) = .true.
+      end do
+      ndrop = 0
+      if (trim(sd_plant) == "drop_channel") then
+        !! planted (row I2): the first coupled channel, in command order, that receives from another coupled channel is left
+        !! out of D, so it runs in phase 1, before the water it receives exists
+        ic = sp_ob1%objs
+        do while (ic /= 0 .and. ndrop == 0)
+          if (sd_in_d(ic)) then
+            do in = 1, ob(ic)%rcv_tot
+              if (sd_in_d(ob(ic)%obj_in(in))) then
+                ndrop = ic; exit
+              end if
+            end do
+          end if
+          ic = ob(ic)%cmd_next
+        end do
+        if (ndrop == 0) call coupler_fatal("same-day: plant drop_channel found no coupled channel that receives from another")
+        sd_drop_gis = int(ob(ndrop)%gis_id)
+      end if
+      do
+        changed = .false.
+        do i = 1, sp_ob%objs
+          if (sd_in_d(i)) cycle
+          do in = 1, ob(i)%rcv_tot
+            if (sd_in_d(ob(i)%obj_in(in))) then
+              sd_in_d(i) = .true.; changed = .true.; exit
+            end if
+          end do
+        end do
+        if (.not. changed) exit
+      end do
+      if (ndrop > 0) sd_in_d(ndrop) = .false.
+      !! counts for the record: D by object type, and the longest chain of D objects (the loop needs at most that many sweeps
+      !! at fixed heads, DESIGN.md section 6)
+      ncha = 0; nres = 0; noth = 0; sd_levels = 0
+      allocate (lev(sp_ob%objs)); lev = 0
+      ic = sp_ob1%objs
+      do while (ic /= 0)
+        if (sd_in_d(ic)) then
+          lev(ic) = 1
+          do in = 1, ob(ic)%rcv_tot
+            iob = ob(ic)%obj_in(in)
+            if (sd_in_d(iob)) lev(ic) = max(lev(ic), lev(iob) + 1)
+          end do
+          sd_levels = max(sd_levels, lev(ic))
+          select case (trim(ob(ic)%typ))
+          case ("chandeg", "cha")
+            ncha = ncha + 1
+          case ("res")
+            nres = nres + 1
+          case default
+            noth = noth + 1
+          end select
+        end if
+        ic = ob(ic)%cmd_next
+      end do
+      deallocate (lev)
+      sd_nd = ncha + nres + noth
+      if (sd_nd /= count(sd_in_d)) call coupler_fatal("same-day: an object of D is not in the command order")
+
+      allocate (sd_hin_new(size(drv_hin)), sd_hin_push(size(drv_hin)))
+      sd_hin_new = 0.0_c_double; sd_hin_push = 0.0_c_double
+      allocate (sd_bf_old(0:max_gis)); sd_bf_old = 0.0_c_double
+      cb_record = .not. sd_same
+      call sd_day_reset
+
+      write (msg,'(a,i0,a,i0,a,i0,a,i0,a,i0,a,i0,a,i0,a,i0,a,i0)') " MF6 COUPLER: same-day set D holds ", sd_nd, " of ", &
+        sp_ob%objs, " objects (", ncha, " channels, ", nres, " reservoirs, ", noth, " other), longest chain ", sd_levels, &
+        "; solutions ", sd_nsol, ", flow MXITER ", sd_mxiter(1), ", sweep cap ", sd_cap, "; inflow values per trial ", &
+        size(drv_hin)
+      if (ndrop > 0) write (msg(len_trim(msg)+1:),'(a,i0)') "; PLANTED: left out of D the channel with gis ", sd_drop_gis
+      write (*,'(a)') trim(msg)
+      open (newunit=sd_iu, file="mf6_sameday.out", status="replace", action="write")
+      write (sd_iu,'(a)') trim(adjustl(sd_mode))
+      write (sd_iu,'(a)') trim(adjustl(msg))
+      write (sd_iu,'(a)') "day sweeps trials mean_rule it1 conv1 it2 conv2 dmax_m3 dmax_gis nval ndiff   (Q1167, per coupled " // &
+        "day: sweeps = flow outer iterations fed by a trial; trials = trial passes; mean_rule = 1 if a push was the mean of " // &
+        "the newest trial and the inflows last pushed; itN convN = solution N's outer iterations and converged flag, -1 = no such solution; dmax = largest " // &
+        "change of a channel's inflow at the loop's end and its channel; nval ndiff = inflow values compared between the " // &
+        "committed pass and the last trial, and how many differ)"
+      flush (sd_iu)
+      end subroutine sameday_setup
+
+      !! ================================================================
+      integer function mf6_int_scalar(addr, found)
+      !! Q1167: the value of one of MF6's integer scalars, by its memory address
+      character(len=*), intent(in) :: addr
+      logical, intent(out) :: found
+      type(c_ptr) :: cp
+      integer(c_int), pointer :: ip
+      integer :: ios
+      cp = c_null_ptr; found = .false.; mf6_int_scalar = 0
+      ios = p_get_value_ptr_int(trim(addr)//c_null_char, cp)
+      if (ios /= 0 .or. .not. c_associated(cp)) return
+      call c_f_pointer(cp, ip)
+      mf6_int_scalar = int(ip); found = .true.
+      end function mf6_int_scalar
+
+      logical function resolve_xmi()
+      !! Q1167: the four solve-level entry points; .false. if the library lacks one
+      type(c_funptr) :: fp
+      resolve_xmi = .false.
+      fp = c_dlsym(mf6_handle, "get_subcomponent_count"//c_null_char)
+      if (.not. c_associated(fp)) return
+      call c_f_procpointer(fp, p_get_subcomponent_count)
+      fp = c_dlsym(mf6_handle, "prepare_solve"//c_null_char)
+      if (.not. c_associated(fp)) return
+      call c_f_procpointer(fp, p_prepare_solve)
+      fp = c_dlsym(mf6_handle, "solve"//c_null_char)
+      if (.not. c_associated(fp)) return
+      call c_f_procpointer(fp, p_solve)
+      fp = c_dlsym(mf6_handle, "finalize_solve"//c_null_char)
+      if (.not. c_associated(fp)) return
+      call c_f_procpointer(fp, p_finalize_solve)
+      resolve_xmi = .true.
+      end function resolve_xmi
+
+      !! ================================================================
+      logical function mf6_sameday_two_phase()
+      !! Q1167: command runs its objects in two phases (outside D, then in D) with mf6_sameday_between in between
+      mf6_sameday_two_phase = mf6_active .and. sd_two
+      end function mf6_sameday_two_phase
+
+      logical function mf6_sameday_phase2(iob)
+      !! Q1167: this object is in D
+      integer, intent(in) :: iob
+      mf6_sameday_phase2 = .false.
+      if (allocated(sd_in_d)) then
+        if (iob >= 1 .and. iob <= size(sd_in_d)) mf6_sameday_phase2 = sd_in_d(iob)
+      end if
+      end function mf6_sameday_phase2
+
+      !! ================================================================
+      subroutine mf6_sameday_between (walk)
+      !! Q1167: called by command between its two object phases; walk(2) runs phase 2. exchange sameday: the coupled solve
+      !! of this day. exchange lagged: row I3's discarded trials, if any (MF6 is stepped after command, as before).
+      implicit none
+      procedure(sd_walk_if) :: walk
+      integer :: k
+      if (.not. (mf6_active .and. sd_two)) return
+      sd_walk => walk
+      if (sd_same) then
+        call sameday_solve
+      else
+        do k = 1, sd_trials
+          call run_trial (mf6_daycount + 1)
+        end do
+      end if
+      end subroutine mf6_sameday_between
+
+      !! ================================================================
+      subroutine sameday_solve
+      !! Q1167: the coupled solve of one day (DESIGN.md section 4). MF6's flow solution is iterated by solve(1); before each
+      !! iteration SFR gets the channel inflows that a trial routing pass returned under the exchange of the iteration before.
+      !! The loop ends when MF6 reports convergence and the newest trial's inflows are within the tolerance of the ones MF6
+      !! last used. bf_chan then holds SFR's exchange of THIS day (GWFLOW is not solved again by finalize_solve), and phase 2
+      !! replays the last trial with it.
+#if defined(__INTEL_COMPILER) || defined(__INTEL_LLVM_COMPILER)
+      use ifport, only : chdir          !! gfortran provides CHDIR as a GNU intrinsic
+#endif
+      implicit none
+      integer :: istat, ios, k, nit, cv, gmax
+      integer(c_int) :: one, conv
+      real(c_double) :: tnow, tprev, tday, dt0, dmax
+      logical :: within, pushed
+      character(len=300) :: msg
+
+      mf6_daycount = mf6_daycount + 1          !! the day is counted here; mf6_coupler_step only closes it
+      sd_day_open = .false.
+      istat = getcwd_safe(sd_cwd0)
+      istat = chdir(trim(mf6_ws))
+      call fpe_off(sd_halt)
+      sd_in_solve = .true.
+      ios = p_get_current_time(tnow)
+      sd_tnow = tnow
+      if (tnow < mf6_tend) then
+        sd_day_open = .true.
+        tprev = tnow
+        tday = min(tprev + 1.0_c_double, mf6_tend)
+        dt0 = 0.0_c_double
+        ios = p_prepare_time_step(dt0)
+        if (rch_ready) call push_recharge
+        call carry_back_unmet                   !! yesterday's floor, if any; its rows were written when that day closed
+        if (src_ready) call push_pfas_src
+        one = 1_c_int
+        ios = p_prepare_solve(one)
+        if (ios /= 0) call coupler_fatal("same-day: MF6 prepare_solve failed for solution 1")
+        conv = 0_c_int; pushed = .false.; dmax = 0.0_c_double; gmax = -1
+        do
+          !! a trial of phase 2 under the exchange now in bf_chan (yesterday's before the first solve)
+          call run_trial (mf6_daycount)
+          if (pushed) then
+            call inflow_change (sd_hin_new, sd_hin_push, dmax, gmax, within)
+            if (conv == 1_c_int .and. within) exit
+          end if
+          if (sd_d_sweeps >= sd_cap) then
+            ios = p_finalize_solve(one)         !! MF6 writes its own lines for the step first
+            sd_d_it(1) = sd_d_sweeps; sd_d_cv(1) = 0; sd_d_dmax = dmax; sd_d_gmax = gmax
+            call sd_write_row
+            write (msg,'(a,i0,a,i0,a,i0,a,es12.5,a,i0)') "same-day: coupled day ", mf6_daycount, &
+              ", solution 1: the exchange loop did not close in ", sd_d_sweeps, " sweeps (MF6 converged flag ", int(conv), &
+              "; largest inflow change ", dmax, " m3 at the channel with gis ", gmax
+            call coupler_fatal(trim(msg)//")")
+          end if
+          if (pushed .and. sd_d_sweeps >= 20) then
+            !! a channel that flips between dry and wet does not settle: from here the push is the mean of the newest trial
+            !! and the inflows MF6 last used (under-relaxation by one half). The loop's test is the same either way.
+            sd_hin_push(:) = 0.5_c_double * (sd_hin_new(:) + sd_hin_push(:))
+            sd_d_mean = 1
+          else
+            sd_hin_push(:) = sd_hin_new(:)
+          end if
+          call drive_apply (sd_hin_push, .false.)
+          sd_d_sweeps = sd_d_sweeps + 1
+          ios = p_solve(one, conv)
+          if (ios /= 0) call coupler_fatal("same-day: MF6 solve failed for solution 1")
+          sd_bf_old(:) = bf_chan(:)
+          call pull_exchange                    !! SFR's exchange after this iteration, for the next trial
+          pushed = .true.
+        end do
+        ios = p_finalize_solve(one)
+        if (ios /= 0) call coupler_fatal("same-day: MF6 finalize_solve failed for solution 1")
+        sd_d_it(1) = sd_d_sweeps; sd_d_cv(1) = 1; sd_d_dmax = dmax; sd_d_gmax = gmax
+        !! the other solutions (transport) exactly as MF6 runs them
+        do k = 2, sd_nsol
+          call xmi_solution (k, nit, cv)
+          if (k == 2) then
+            sd_d_it(2) = nit; sd_d_cv(2) = cv
+          end if
+          if (cv /= 1) then
+            call sd_write_row
+            write (msg,'(a,i0,a,i0,a,i0,a,es12.5,a,i0,a)') "same-day: coupled day ", mf6_daycount, ", solution ", k, &
+              " did not converge in ", nit, " outer iterations (largest inflow change of the flow loop ", dmax, &
+              " m3 at the channel with gis ", gmax, "; see the MF6 listings)"
+            call coupler_fatal(trim(msg))
+          end if
+        end do
+        ios = p_finalize_time_step()
+        if (ios /= 0) then
+          write (*,*) "MF6 COUPLER: finalize_time_step failed day ", mf6_daycount, " status ", ios
+          call coupler_fatal("MF6 finalize_time_step failed on a coupled day (see mfsim.lst)")
+        end if
+        ios = p_get_current_time(tnow)
+        sd_tnow = tnow
+        if (.not. (tnow > tprev)) call clock_stop(tprev, tnow, tday, 1, "MF6 clock did not advance within a coupled day")
+        if (tnow > tday + 1.0e-6_c_double) call clock_stop(tprev, tnow, tday, 1, &
+          "MF6 clock overshot the SWAT+ day end (an MF6 time step is longer than the coupling step)")
+        if (tnow < tday - 1.0e-6_c_double) call clock_stop(tprev, tnow, tday, 1, &
+          "same-day: MF6 took a time step shorter than the coupled day (NSTP above 1 and ATS are refused)")
+        !! commit: the day's drive record is of the inflows MF6 used; the exchange is SFR's of this day
+        call drive_apply (sd_hin_push, .true.)
+        call pull_baseflow
+        if (trim(sd_plant) == "replay_prev") bf_chan(:) = sd_bf_old(:)   !! planted (row I4): the next-to-last trial's exchange
+        if (pdis_ready) call pull_pfas_discharge
+        clk_days = clk_days + 1
+        clk_maxsub = max(clk_maxsub, 1)
+        if (clk_iu /= 0) then
+          write (clk_iu,'(i0,1x,f18.8,1x,f18.8,1x,i0)') mf6_daycount, tprev, tnow, 1
+          flush (clk_iu)
+        end if
+      end if
+      sd_in_solve = .false.
+      call fpe_restore(sd_halt)
+      istat = chdir(trim(sd_cwd0))
+      end subroutine sameday_solve
+
+      !! ================================================================
+      subroutine sameday_close_day
+      !! Q1167: after command on a same-day day. Row I4: the inflows of the committed phase 2 against the last trial's, value
+      !! by value. The floor's rows of this day are written here, labelled with the day the floor acted; MF6 takes them back
+      !! at tomorrow's solve.
+      implicit none
+      integer :: g
+      if (sd_day_open) then
+        if (drv_capday /= mf6_daycount) call coupler_fatal( &
+          "same-day: no inflow capture after phase 2 of this coupled day (mf6_drive_capture must run in command)")
+        sd_d_nval = size(drv_hin)
+        sd_d_ndiff = count(drv_hin(:) /= sd_hin_new(:))
+        if (cb_iu /= 0) then
+          do g = 0, max_gis
+            if (unmet_chan(g) > 0.0_c_double) write (cb_iu,'(i0,1x,i0,1x,es16.8)') mf6_daycount, g, unmet_chan(g)
+          end do
+        end if
+        call sd_write_row
+        sd_day_open = .false.
+      end if
+      call year_line(sd_tnow)
+      end subroutine sameday_close_day
+
+      !! ================================================================
+      subroutine run_trial (day)
+      !! Q1167: one trial of phase 2 in a discarded copy of the process; its inflows come back in sd_hin_new. Any failure of
+      !! the child is a named stop with the day and the trial's number.
+      use mf6_trial, only : trial_run
+      implicit none
+      integer, intent(in) :: day
+      logical :: ok
+      character(len=200) :: why
+      character(len=300) :: msg
+      sd_d_trials = sd_d_trials + 1
+      call trial_run (sd_trial_body, sd_hin_new, sd_wait, trim(sd_plant) == "inproc_trial", ok, why)
+      if (.not. ok) then
+        write (msg,'(a,i0,a,i0,a,a)') "same-day: coupled day ", day, ", trial ", sd_d_trials, ": ", trim(why)
+        call coupler_fatal(trim(msg))
+      end if
+      end subroutine run_trial
+
+      !! ================================================================
+      subroutine sd_trial_body (vec)
+      !! Q1167: what a trial child runs: phase 2 as the committed pass will run it, then the same capture that feeds the
+      !! drive. It never calls MF6. Under plant inproc_trial it runs in the parent itself.
+#if defined(__INTEL_COMPILER) || defined(__INTEL_LLVM_COMPILER)
+      use ifport, only : chdir          !! gfortran provides CHDIR as a GNU intrinsic
+#endif
+      implicit none
+      real(c_double), intent(out) :: vec(:)
+      integer :: istat, iu
+      sd_trial = .true.
+      if (sd_in_solve) then
+        call fpe_restore(sd_halt)               !! the engine's own floating-point halting, as in the committed pass
+        istat = chdir(trim(sd_cwd0))
+      end if
+      if (trim(sd_plant) == "child_open" .or. trim(sd_plant) == "child_write") then
+        !! planted (row I7): the child creates a file, and under child_write writes to it
+        open (newunit=iu, file="mf6_sameday_plant.tmp", status="replace", action="write")
+        if (trim(sd_plant) == "child_write") then
+          write (iu,'(a)') "planted write from a trial child"
+          flush (iu)
+        end if
+        close (iu)
+      end if
+      vec(:) = 0.0_c_double
+      call sd_walk (2)
+      call drive_capture_into (vec)
+      sd_trial = .false.
+      end subroutine sd_trial_body
+
+      !! ================================================================
+      subroutine inflow_change (a, b, dmax, gmax, within)
+      !! Q1167: the loop's test. Per driven channel, the sum over its sources of |a - b| (a = the newest trial's inflows,
+      !! b = the inflows MF6 last used) against sd_tol_rel times the channel's inflow in b plus sd_tol_abs. dmax and gmax:
+      !! the largest such sum and its channel.
+      implicit none
+      real(c_double), intent(in) :: a(:), b(:)
+      real(c_double), intent(out) :: dmax
+      integer, intent(out) :: gmax
+      logical, intent(out) :: within
+      integer :: k, g, j
+      real(c_double) :: d, s
+      within = .true.; dmax = 0.0_c_double; gmax = -1
+      do k = 1, n_order
+        g = drv_order(k)
+        d = 0.0_c_double; s = 0.0_c_double
+        do j = drv_inptr(g), drv_inptr(g + 1) - 1
+          d = d + abs(a(j) - b(j)); s = s + abs(b(j))
+        end do
+        if (.not. (d <= sd_tol_rel * s + sd_tol_abs)) within = .false.      !! a NaN is not within
+        if (d > dmax .or. gmax < 0) then
+          dmax = d; gmax = g
+        end if
+      end do
+      end subroutine inflow_change
+
+      !! ================================================================
+      subroutine pull_exchange
+      !! Q1167: bf_chan from SFR's GWFLOW as pull_baseflow sets it, and nothing else (no totals, no carry-back weights)
+      implicit none
+      integer :: e, r
+      bf_chan = 0.0_c_double
+      do e = 1, n_bf
+        r = bf_reach(e)
+        if (r >= 0 .and. r < n_sfr) bf_chan(bf_gis(e)) = bf_chan(bf_gis(e)) + (-gwf_arr(r+1))
+      end do
+      end subroutine pull_exchange
+
+      !! ================================================================
+      subroutine drive_apply (v, record)
+      !! Q1167: set SFR's INFLOW and RUNOFF from the inflows in v by the Q1137 drive. record = .false. inside the loop;
+      !! .true. once, at the day's commit, for the inflows MF6 used (mf6_drive.out and the drive's totals).
+      implicit none
+      real(c_double), intent(in) :: v(:)
+      logical, intent(in) :: record
+      drv_hin(:) = v(:)
+      drv_capday = mf6_daycount
+      drv_record = record
+      call push_drive(.true.)
+      drv_record = .true.
+      end subroutine drive_apply
+
+      !! ================================================================
+      subroutine xmi_solution (isol, nit, conv)
+      !! Q1167: one solution as MF6's own driver runs it: prepare_solve, solve until it reports convergence or its MXITER
+      !! is reached, finalize_solve. conv is solve's own flag: finalize_solve returns success on non-convergence, and
+      !! nothing on this path sets the flag finalize_time_step reads.
+      implicit none
+      integer, intent(in) :: isol
+      integer, intent(out) :: nit, conv
+      integer(c_int) :: i, cv
+      integer :: ios
+      character(len=120) :: msg
+      i = int(isol, c_int)
+      ios = p_prepare_solve(i)
+      nit = 0; cv = 0_c_int
+      if (ios == 0) then
+        do
+          nit = nit + 1
+          ios = p_solve(i, cv)
+          if (ios /= 0) exit
+          if (isol == 1 .and. nit == 1 .and. trim(sd_plant) == "second_push") then
+            !! planted (row I1): other inflows after the first iteration, and one more iteration at least
+            drv_inflow(1:n_sfr) = 0.5_c_double * drv_inflow(1:n_sfr)
+            cv = 0_c_int
+          end if
+          if (cv == 1_c_int .or. nit >= sd_mxiter(isol)) exit
+        end do
+        if (ios == 0) ios = p_finalize_solve(i)
+      end if
+      if (ios /= 0) then
+        write (msg,'(a,i0,a,i0)') "same-day: MF6 failed inside the solve of solution ", isol, " on coupled day ", mf6_daycount
+        call coupler_fatal(trim(msg))
+      end if
+      conv = int(cv)
+      end subroutine xmi_solution
+
+      !! ================================================================
+      subroutine xmi_step_solutions
+      !! Q1167: exchange lagged: every solution of this MF6 time step by the solve-level entry points, in MF6's order
+      implicit none
+      integer :: k, nit, cv
+      character(len=200) :: msg
+      do k = 1, sd_nsol
+        call xmi_solution (k, nit, cv)
+        if (k <= 2) then
+          sd_d_it(k) = nit; sd_d_cv(k) = cv
+        end if
+        if (cv /= 1) then
+          call sd_write_row
+          write (msg,'(a,i0,a,i0,a,i0,a)') "same-day stepping: coupled day ", mf6_daycount, ", solution ", k, &
+            " did not converge in ", nit, " outer iterations (see the MF6 listings)"
+          call coupler_fatal(trim(msg))
+        end if
+      end do
+      end subroutine xmi_step_solutions
+
+      !! ================================================================
+      subroutine sd_write_row
+      !! Q1167: the day's row of mf6_sameday.out, the run's totals, and a clean record for the next day
+      implicit none
+      if (sd_iu /= 0) then
+        write (sd_iu,'(i0,3(1x,i0),4(1x,i0),1x,es16.8,3(1x,i0))') mf6_daycount, sd_d_sweeps, sd_d_trials, sd_d_mean, &
+          sd_d_it(1), sd_d_cv(1), sd_d_it(2), sd_d_cv(2), sd_d_dmax, sd_d_gmax, sd_d_nval, sd_d_ndiff
+        flush (sd_iu)
+      end if
+      sd_days = sd_days + 1
+      sd_tot_sweeps = sd_tot_sweeps + sd_d_sweeps
+      sd_max_sweeps = max(sd_max_sweeps, sd_d_sweeps)
+      sd_tot_trials = sd_tot_trials + sd_d_trials
+      sd_meandays = sd_meandays + sd_d_mean
+      sd_tot_nval = sd_tot_nval + int(sd_d_nval, c_long_long)
+      sd_tot_ndiff = sd_tot_ndiff + sd_d_ndiff
+      call sd_day_reset
+      end subroutine sd_write_row
+
+      subroutine sd_day_reset
+      implicit none
+      sd_d_sweeps = 0; sd_d_trials = 0; sd_d_mean = 0; sd_d_gmax = -1; sd_d_nval = 0; sd_d_ndiff = 0
+      sd_d_it(:) = 0; sd_d_cv(:) = -1; sd_d_dmax = 0.0_c_double
+      end subroutine sd_day_reset
+
       subroutine fpe_off(saved)
       !! The engine is built with -fpe0 (trap on invalid/divzero/overflow),
       !! a PROCESS-WIDE FPU setting.  MODFLOW 6 legitimately produces and

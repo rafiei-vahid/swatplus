@@ -258,7 +258,10 @@
       real(c_double), allocatable :: sd_share(:)         !! (0:max_gis) (supply + gains - losses) / (supply + gains), in 0..1
       logical, allocatable :: sd_shared(:)               !! (0:max_gis) sd_share is set for this channel
       logical :: sd_share_now = .false.  !! the trial being run applies the share rule (set by the parent before the fork)
-      logical :: sd_d_plain = .false.    !! this day's trials apply the volume (the key, or a confirming trial that failed)
+      logical :: sd_d_plain = .false.    !! this day's trials apply the volume (the key, or sd_conf_max failed confirmations)
+      real(c_double), allocatable :: sd_hin_keep(:)      !! a share trial's inflows, kept across its confirming trial
+      integer :: sd_d_nconf = 0          !! confirming trials that did not pass this day
+      integer, parameter :: sd_conf_max = 5
       integer :: sd_tr_iu = 0, sd_tr_rows = 0            !! mf6_sameday_trace.out and its rows so far
       integer, parameter :: sd_tr_max = 200000
       integer :: sd_iu = 0                               !! mf6_sameday.out; NEWUNIT is NEGATIVE, 0 = not open
@@ -2028,8 +2031,8 @@
       sd_nd = ncha + nres + noth
       if (sd_nd /= count(sd_in_d)) call coupler_fatal("same-day: an object of D is not in the command order")
 
-      allocate (sd_hin_new(size(drv_hin)), sd_hin_push(size(drv_hin)))
-      sd_hin_new = 0.0_c_double; sd_hin_push = 0.0_c_double
+      allocate (sd_hin_new(size(drv_hin)), sd_hin_push(size(drv_hin)), sd_hin_keep(size(drv_hin)))
+      sd_hin_new = 0.0_c_double; sd_hin_push = 0.0_c_double; sd_hin_keep = 0.0_c_double
       allocate (sd_bf_old(0:max_gis)); sd_bf_old = 0.0_c_double
       allocate (sd_gain(0:max_gis), sd_loss(0:max_gis), sd_supply(0:max_gis), sd_share(0:max_gis), sd_shared(0:max_gis))
       sd_gain = 0.0_c_double; sd_loss = 0.0_c_double; sd_supply = 0.0_c_double; sd_share = 1.0_c_double
@@ -2186,7 +2189,7 @@
         ios = p_prepare_solve(one)
         if (ios /= 0) call coupler_fatal("same-day: MF6 prepare_solve failed for solution 1")
         conv = 0_c_int; pushed = .false.; dmax = 0.0_c_double; gmax = -1; meanpush = 0
-        sd_d_plain = .not. sd_prop
+        sd_d_plain = .not. sd_prop; sd_d_nconf = 0
         do
           !! a trial of phase 2 under the exchange now in bf_chan (yesterday's before the first solve)
           kind = merge(1, 0, sd_d_plain)
@@ -2199,12 +2202,22 @@
             if (conv == 1_c_int .and. within) then
               if (kind == 1) exit             !! a trial that applied the volume: the committed pass replays it
               !! a share trial passed: the trial that applies the volume under the same exchange decides. It is the
-              !! day's last trial if it passes; if not, the day's remaining trials apply the volume and this one is pushed
+              !! day's last trial if it passes. If it does not, the share trials go on as if it had not run: the two
+              !! rules differ by the part of the tolerance the share trial left, summed down a chain, and that part
+              !! falls as the loop goes on. After sd_conf_max such trials in a day the day's remaining trials apply
+              !! the volume, and the last of them is pushed
+              sd_hin_keep(:) = sd_hin_new(:)
               call run_trial (mf6_daycount)
               call inflow_change (sd_hin_new, sd_hin_push, dmax, gmax, within)
               call sweep_record (int(conv), meanpush, 2, dmax, gmax)
               if (within) exit
-              sd_d_plain = .true.
+              sd_d_nconf = sd_d_nconf + 1
+              if (sd_d_nconf >= sd_conf_max) then
+                sd_d_plain = .true.
+              else
+                sd_hin_new(:) = sd_hin_keep(:)
+                call inflow_change (sd_hin_new, sd_hin_push, dmax, gmax, within)
+              end if
             end if
           end if
           if (sd_d_sweeps >= sd_cap) then

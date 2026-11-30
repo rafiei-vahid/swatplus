@@ -1959,7 +1959,7 @@
       cb_record = .not. sd_same
       call sd_day_reset
 
-      write (msg,'(a,i0,a,i0,a,i0,a,i0,a,i0,a,i0,a,i0,a,i0,a,i0)') " MF6 COUPLER: same-day set D holds ", sd_nd, " of ", &
+      write (msg,'(10(a,i0))') " MF6 COUPLER: same-day set D holds ", sd_nd, " of ", &
         sp_ob%objs, " objects (", ncha, " channels, ", nres, " reservoirs, ", noth, " other), longest chain ", sd_levels, &
         "; solutions ", sd_nsol, ", flow MXITER ", sd_mxiter(1), ", sweep cap ", sd_cap, "; inflow values per trial ", &
         size(drv_hin)

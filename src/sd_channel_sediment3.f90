@@ -12,6 +12,7 @@
       use basin_module, only : bsn_cc
       use gwflow_module, only : flood_freq
       use channel_velocity_module
+      use mf6_coupler, only : mf6_sameday_exchange
 
       implicit none
 
@@ -278,6 +279,19 @@
       rto = bed_ero%flo / ht1%flo
       !ob(icmd)%tsin(:) = (1. - rto) * ob(icmd)%tsin(:)
       !ht1 = ht1 + bed_ero
+
+      else if (mf6_sameday_exchange()) then
+        !! Q1167 (smoke s3): under the same-day MF6 exchange the rain on the channel's own surface is added
+        !! whatever the channel's water after the exchange. The block above adds it only above 1.e-6 m3, and
+        !! a channel that SFR dried sits at that test (zero, or a rounding residue on either side of it): its
+        !! rain was in one trial of the exchange loop and out of the next, and the loop did not close on a
+        !! day with rain. The water is the same as in the block above: ht1%flo + precip. Nothing else of the
+        !! block runs here. Without mf6_sameday.con, or under "exchange lagged", this branch is never taken.
+        ch_wat_d(ich)%area_ha = sd_ch(ich)%chl * sd_ch(ich)%chw / 10.
+        precip = 10. * wst(iwst)%weat%precip * ch_wat_d(ich)%area_ha
+        ch_wat_d(ich)%precip = precip
+        ob(icmd)%tsin(:) = ob(icmd)%tsin(:) + precip / real(size(ob(icmd)%tsin))
+        ht1%flo = ht1%flo + precip
 
       end if        ! inflow>0
 

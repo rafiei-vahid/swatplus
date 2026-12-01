@@ -1,6 +1,26 @@
       module output_path_module
       
+      use, intrinsic :: iso_c_binding, only: c_int, c_char, c_null_char
+      
       implicit none
+      
+      !! C library calls (POSIX mkdir/access; on Windows the C runtime's mkdir/access, where the
+      !! mode argument is not read). They replace the shell commands that made and checked out_path.
+      interface
+        function c_mkdir(path, mode) bind(c, name="mkdir") result(r)
+          import :: c_int, c_char
+          character(kind=c_char), dimension(*), intent(in) :: path
+          integer(c_int), value :: mode
+          integer(c_int) :: r
+        end function c_mkdir
+        function c_access(path, amode) bind(c, name="access") result(r)
+          import :: c_int, c_char
+          character(kind=c_char), dimension(*), intent(in) :: path
+          integer(c_int), value :: amode
+          integer(c_int) :: r
+        end function c_access
+      end interface
+      private :: c_mkdir, c_access, c_int, c_char, c_null_char
       
       !! Output path for all output files
       character(len=256) :: out_path = ""
@@ -14,7 +34,6 @@
       
       character(len=*), intent(in) :: path_in
       character(len=256) :: path_work, path_mkdir
-      character(len=512) :: cmd
       character(len=32) :: os_env
       integer :: i, path_len, stat
       logical :: is_windows
@@ -87,35 +106,16 @@
         out_path = trim(path_work) // '/'
       end if
       
-      !! Create the directory
-      if (is_windows) then
-        !! Windows: use cmd /c to run mkdir and suppress output
-        cmd = 'cmd /c mkdir "' // trim(path_mkdir) // '" 2>NUL'
-      else
-        !! Unix: use mkdir -p (creates parent directories, no error if exists)
-        cmd = 'mkdir -p "' // trim(path_mkdir) // '" 2>/dev/null'
-      end if
-      call execute_command_line(trim(cmd), wait=.true., exitstat=stat)
-      
-      !! Verify directory exists using INQUIRE
-      inquire(file=trim(path_mkdir), exist=dir_exists)
-      
-      !! If inquire failed, try alternate method - check via directory listing
+      !! Create the directory (make_dir below: the C library, no shell)
+      call make_dir(trim(path_mkdir))
+
+      !! Verify the directory exists (access mode 0: existence only; INQUIRE(FILE=) on a
+      !! directory is not portable across compilers)
+      dir_exists = (c_access(trim(path_mkdir) // c_null_char, 0_c_int) == 0)
       if (.not. dir_exists) then
-        if (is_windows) then
-           !! Windows check
-           cmd = 'cmd /c "if exist "' // trim(path_mkdir) // '" (exit 0) else (exit 1)"'
-        else
-           !! Unix check
-           cmd = 'test -d "' // trim(path_mkdir) // '"'
-        end if
-        call execute_command_line(trim(cmd), wait=.true., exitstat=stat)
-        
-        if (stat /= 0) then
-          write (*,*) "! ERROR: cannot create or access path specified in file.cio (out_path)"
-          write (*,*) "  > Path: ", trim(path_in)
-          stop 1
-        end if
+        write (*,*) "! ERROR: cannot create or access path specified in file.cio (out_path)"
+        write (*,*) "  > Path: ", trim(path_in)
+        stop 1
       end if
       
       !! Write confirmation
@@ -123,6 +123,31 @@
       
       return
       end subroutine init_output_path
+      
+      !! Make a directory and its missing parents, one level at a time, through the C library.
+      !! No shell: a path is never part of a command line, so quotes or & in a model's file
+      !! cannot run anything. A level that exists already, or cannot be made, is skipped; the
+      !! caller checks the result. Mode 511 is octal 777 (the umask applies).
+      subroutine make_dir(path)
+      
+      implicit none
+      
+      character(len=*), intent(in) :: path
+      integer :: i
+      integer(c_int) :: r
+      
+      do i = 2, len_trim(path)
+        if (path(i:i) == '/' .or. path(i:i) == '\') then
+          if (path(i-1:i-1) /= ':' .and. path(i-1:i-1) /= '/' .and. &
+              path(i-1:i-1) /= '\') then
+            r = c_mkdir(path(1:i-1) // c_null_char, 511_c_int)
+          end if
+        end if
+      end do
+      r = c_mkdir(trim(path) // c_null_char, 511_c_int)
+      
+      return
+      end subroutine make_dir
       
       !! Get full output file path by prepending out_path to filename
       function get_output_filename(filename) result(full_path)

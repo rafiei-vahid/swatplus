@@ -12,13 +12,11 @@
       use sd_channel_module
       use time_module
       use recall_module
+      use output_path_module, only: make_dir
 
       implicit none
       
       external :: copy_file
-#if defined(__INTEL_COMPILER) || defined(__INTEL_LLVM_COMPILER)
-      external :: SYSTEM
-#endif
       
       integer :: iaqu
       integer :: icha
@@ -31,8 +29,6 @@
       integer :: iob
       integer :: i ! loop counter
       integer, parameter :: ifile = 14              ! number of SWAT input files to copy to SWIFT folder
-      character(len=100) :: folderPath
-      character(len=100) :: command
       character(len=25)  :: file_list(ifile)  ! list of SWAT input files to copy to SWIFT folder
       logical :: i_exist
       
@@ -66,10 +62,8 @@
       
       !! check for file_cio.swf to determine if SWIFT folder exist
       inquire (file="SWIFT/file_cio.swf", exist=i_exist)
-      if (.not. i_exist) then   ! if not use system-specific command to create SWIFT folder
-        folderPath = "SWIFT"
-        command = 'mkdir ' // trim(folderPath)
-        call SYSTEM(command)
+      if (.not. i_exist) then   ! if not, create the SWIFT folder (C library, no shell)
+        call make_dir("SWIFT")
       end if
     
       !! write new file.cio

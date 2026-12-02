@@ -236,6 +236,13 @@
       logical :: sd_prop = .true.        !! trial_rule = share
       integer :: sd_trace_from = 0       !! mf6_sameday_trace.out holds rows from this sweep of a day on (0 = no such file)
       integer :: sd_trace_day = 1        !! ... and from this coupled day on
+      !! TWO-WAY-SD-CELL-31661 (diagnostic keys, off by default; a deck without them runs as before):
+      integer :: sd_trace_node = 0       !! mf6_sameday_node.out holds this user node's head at each flow iteration of day
+                                         !! sd_trace_day (0 = no such file; needs hold, which reads the grid)
+      integer :: sd_freeze_from = 0      !! from this sweep of day sd_trace_day on the loop pushes nothing new: SFR keeps the
+                                         !! inflows it has and the tests go on (0 = off; needs trace_node)
+      integer :: sd_n_iu = 0, sd_n_red = 0               !! mf6_sameday_node.out, and the node's index among active cells
+      logical :: sd_n_push = .false.     !! the loop pushed new inflows before this sweep's solve
       integer :: sd_wait = 600           !! seconds the parent waits for one trial child
       character(len=16) :: sd_plant = "none"             !! a planted fault for an acceptance row's control; named in the mode line
       character(len=600) :: sd_mode = ""                 !! the mode line: printed once, and first in mf6_sameday.out
@@ -984,6 +991,7 @@
         if (sd_iu /= 0) close (sd_iu)
         if (sd_sw_iu /= 0) close (sd_sw_iu)
         if (sd_tr_iu /= 0) close (sd_tr_iu)
+        if (sd_n_iu /= 0) close (sd_n_iu)
       end if
       if (src_ready) write (*,'(a,es12.4,a)') &
         "   PFAS loaded to aquifer    = ", pfas_src_cum, " ug"
@@ -1854,6 +1862,12 @@
         case ("trace_day")
           read (val,*,iostat=ios) sd_trace_day
           if (ios == 0 .and. sd_trace_day < 1) ios = 1
+        case ("trace_node")
+          read (val,*,iostat=ios) sd_trace_node
+          if (ios == 0 .and. sd_trace_node < 1) ios = 1
+        case ("freeze_from")
+          read (val,*,iostat=ios) sd_freeze_from
+          if (ios == 0 .and. (sd_freeze_from < 2 .or. sd_freeze_from > 1000)) ios = 1
         case ("wait_s")
           read (val,*,iostat=ios) sd_wait
           if (ios == 0 .and. (sd_wait < 1 .or. sd_wait > 3600)) ios = 1
@@ -1894,6 +1908,10 @@
       if (.not. sd_same) sd_prop = .false.
       if (.not. sd_same .and. sd_hold /= 0) call coupler_fatal( &
         "mf6_sameday.con: hold is for exchange sameday (the lagged mode has no exchange loop to hold)")
+      if (sd_trace_node > 0 .and. sd_hold == 0) call coupler_fatal( &
+        "mf6_sameday.con: trace_node needs hold (the hold rule reads the grid)")
+      if (sd_freeze_from > 0 .and. sd_trace_node == 0) call coupler_fatal( &
+        "mf6_sameday.con: freeze_from needs trace_node (a frozen day is read at the node)")
       select case (trim(sd_plant))
       case ("break_iter")
         if (.not. sd_same .or. sd_hold == 0) call coupler_fatal( &
@@ -1936,6 +1954,9 @@
         ", mean_from ", trim(mftxt), ", trial_rule ", merge("share", "plain", sd_prop), ", trace_from ", sd_trace_from, &
         ", trace_day ", sd_trace_day, ", plant ", trim(sd_plant), ", MODFLOW 6 ", trim(ver)
       write (*,'(a)') trim(sd_mode)
+      if (sd_trace_node > 0) write (*,'(a,i0,a,i0,a,i0)') &
+        " MF6 COUPLER: same-day diagnostic (TWO-WAY-SD-CELL-31661): trace_node ", sd_trace_node, ", freeze_from ", &
+        sd_freeze_from, ", day ", sd_trace_day
       end subroutine sameday_mode_line
 
       !! ================================================================
@@ -2168,6 +2189,34 @@
             "iterations; nbad = active cells whose head is not finite or more than one span outside the grid; node " // &
             "head top bot = the worst such cell by user node, 0 = none)"
           flush (sd_h_iu)
+          if (sd_trace_node > 0) then
+            !! TWO-WAY-SD-CELL-31661: the node among the active cells, then its file
+            if (sd_trace_node > sd_h_nodesuser) call coupler_fatal("same-day: trace_node is above the grid's cell count")
+            sd_n_red = sd_trace_node
+            if (sd_h_nodes < sd_h_nodesuser) then
+              sd_n_red = 0
+              cp = c_null_ptr
+              ios = p_get_value_ptr_int("MODFLOW_SFR/DIS/NODEUSER"//c_null_char, cp)
+              if (ios /= 0 .or. .not. c_associated(cp)) call coupler_fatal( &
+                "same-day: trace_node: cannot read MF6 variable MODFLOW_SFR/DIS/NODEUSER")
+              call c_f_pointer(cp, iarr, [sd_h_nodes])
+              do i = 1, sd_h_nodes
+                if (iarr(i) == sd_trace_node) then
+                  sd_n_red = i
+                  exit
+                end if
+              end do
+              if (sd_n_red == 0) call coupler_fatal("same-day: trace_node is not an active cell")
+            end if
+            open (newunit=sd_n_iu, file="mf6_sameday_node.out", status="replace", action="write")
+            write (sd_n_iu,'(a,i0,a,i0,a,i0,a,i0)') "trace_node ", sd_trace_node, " active index ", sd_n_red, &
+              " freeze_from ", sd_freeze_from, " day ", sd_trace_day
+            write (sd_n_iu,'(a)') "day sweep conv push dv_m head_before_m head_m dh_m   (TWO-WAY-SD-CELL-31661, one row " // &
+              "for each flow iteration of the day: conv = MF6's converged flag; push = 1 when the loop pushed new inflows " // &
+              "before this solve, 0 when it did not (held, or frozen from freeze_from on); dv = the iteration's largest " // &
+              "head change anywhere; head_before, head = the node's head before and after the solve; dh = their difference)"
+            flush (sd_n_iu)
+          end if
         end if
       end if
       end subroutine sameday_setup
@@ -2326,7 +2375,11 @@
             call sd_write_row                   !! after the message: the row's writer clears the day's counts
             call coupler_fatal(trim(msg))
           end if
-          if (.not. held) then
+          sd_n_push = .false.
+          if (.not. held .and. sd_freeze_from > 0 .and. mf6_daycount == sd_trace_day .and. &
+              sd_d_sweeps + 1 >= sd_freeze_from) then
+            !! TWO-WAY-SD-CELL-31661: frozen: no new push; SFR keeps the inflows it has; the trials and the tests go on
+          else if (.not. held) then
             !! the mean rule counts the sweeps a trial fed (sd_d_fed): with no hold that is the sweep count
             if (pushed .and. sd_mean_from > 0 .and. sd_d_fed >= sd_mean_from) then
               !! a day not closed in the longest chain's length: from here the push is the mean of the newest trial and
@@ -2339,12 +2392,15 @@
             end if
             call drive_apply (sd_hin_push, .false.)
             sd_d_fed = sd_d_fed + 1
+            sd_n_push = .true.
           end if
           sd_d_sweeps = sd_d_sweeps + 1
           it0 = 0
           if (sd_hold /= 0) it0 = mf6_int_scalar("SLN_1/ITERTOT_TIMESTEP", found)
+          if (sd_n_iu /= 0 .and. mf6_daycount == sd_trace_day) call sd_node_row (0, int(conv))
           ios = p_solve(one, conv)
           if (ios /= 0) call coupler_fatal("same-day: MF6 solve failed for solution 1")
+          if (sd_n_iu /= 0 .and. mf6_daycount == sd_trace_day) call sd_node_row (1, int(conv))
           if (sd_hold /= 0) then
             call sd_health (int(conv), it0, held)
             if (held) then
@@ -2669,6 +2725,39 @@
       sd_d_it(:) = 0; sd_d_cv(:) = -1; sd_d_dmax = 0.0_c_double
       sd_d_fed = 0; sd_d_held = 0
       end subroutine sd_day_reset
+
+      !! ================================================================
+      subroutine sd_node_row (stage, conv)
+      !! TWO-WAY-SD-CELL-31661: the node's head before (stage 0) and after (stage 1) one flow iteration, and the row of
+      !! mf6_sameday_node.out. Reads MF6's heads and SLN_1/HNCG only; changes nothing.
+      implicit none
+      integer, intent(in) :: stage, conv
+      type(c_ptr) :: cp
+      real(c_double), pointer :: x(:), hncg(:)
+      real(c_double), save :: hb = 0.0_c_double
+      real(c_double) :: h, dv
+      integer :: ios
+
+      cp = c_null_ptr
+      ios = p_get_value_ptr_double("MODFLOW_SFR/X"//c_null_char, cp)
+      if (ios /= 0 .or. .not. c_associated(cp)) call coupler_fatal("same-day: trace_node: cannot read MF6 variable MODFLOW_SFR/X")
+      call c_f_pointer(cp, x, [sd_h_nodes])
+      h = x(sd_n_red)
+      if (stage == 0) then
+        hb = h
+        return
+      end if
+      dv = 0.0_c_double
+      cp = c_null_ptr
+      ios = p_get_value_ptr_double("SLN_1/HNCG"//c_null_char, cp)
+      if (ios == 0 .and. c_associated(cp) .and. sd_d_sweeps >= 1 .and. sd_d_sweeps <= sd_mxiter(1)) then
+        call c_f_pointer(cp, hncg, [sd_mxiter(1)])
+        dv = hncg(sd_d_sweeps)
+      end if
+      write (sd_n_iu,'(i0,1x,i0,1x,i0,1x,i0,1x,es16.8e3,2(1x,f0.8),1x,es16.8e3)') mf6_daycount, sd_d_sweeps, conv, &
+        merge(1, 0, sd_n_push), dv, hb, h, h - hb
+      flush (sd_n_iu)
+      end subroutine sd_node_row
 
       !! ================================================================
       subroutine sd_health (conv, it0, held)

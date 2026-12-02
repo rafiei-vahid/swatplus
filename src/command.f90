@@ -232,7 +232,15 @@
 
       !! write object output for entire simulation (fort-leak-fix: no NetCDF backend)
       if (pco%cdfout /= "y") call obj_output
-      
+
+      !! Q1137: keep each driven channel's inflows of the day for the SFR drive (no-op unless mf6_drive.map is present). MF6 is
+      !! stepped only after command returns, and hydin_output (in the print block below) adds ob%hin_d to the month and ZEROES
+      !! it. The capture stands ABOVE the print gate: inside it, a year that print.prt skips (nyskip) made no capture, so the
+      !! lagged drive stopped on its first day ("no inflow capture for this coupled day") and the same-day mode's count of
+      !! differing inflow values compared the last trial with the inflows of the pass before it. ob%hin_d is set by
+      !! command_object for every object on every day, printed or not.
+      call mf6_drive_capture
+
       !! print all output files
       if (time%yrs > pco%nyskip) then
       
@@ -407,9 +415,6 @@
           call recall_output (j)
         end do
 
-        !! Q1137: keep each driven channel's inflows of the day for the SFR drive; hydin_output adds ob%hin_d to the month
-        !! and ZEROES it, and MF6 is stepped only after command returns (no-op unless mf6_drive.map is present)
-        call mf6_drive_capture
         call hydin_output   !if all output is no, then don"t call
         !call hcsin_output  gives allocate error
         if (sp_ob%chandeg > 0 .and. cs_db%num_pests > 0) call basin_ch_pest_output  

@@ -276,6 +276,23 @@
       integer :: sd_nd = 0, sd_levels = 0
       integer(c_long_long) :: sd_tot_nval = 0
       real(c_double) :: sd_tnow = 0.0_c_double
+      !! TWO-WAY-SD-NONCONV: the hold rule of the exchange loop (key hold of mf6_sameday.con). An outer iteration of the
+      !! flow solution is BROKEN when its largest head change is not finite or larger in size than the model's whole
+      !! vertical span (largest cell top minus smallest cell bottom over the active cells). hold healthy: after a broken
+      !! iteration no exchange is pulled and no trial is run; SFR keeps the inflows it was last given and MF6 solves on
+      !! alone until an iteration is not broken. hold converged: the same after every iteration that is broken or that
+      !! MF6 does not flag converged. hold watch: the test and its record only. Without the key nothing here is computed
+      !! or printed. Registration: documents/ops/two-way-sd-nonconv-2026-12-02/REGISTRATION.md (SWATGenX repo).
+      integer :: sd_hold = 0             !! 0 off, 1 watch, 2 healthy, 3 converged
+      real(c_double) :: sd_span = 0.0_c_double, sd_ztop = 0.0_c_double, sd_zbot = 0.0_c_double
+      integer :: sd_h_nodes = 0, sd_h_nodesuser = 0      !! the flow model's active cells, and its cells
+      integer :: sd_h_iu = 0             !! mf6_sameday_hold.out, as sd_iu
+      integer :: sd_d_fed = 0            !! this day's sweeps that were fed by a trial (the mean rule counts these)
+      integer :: sd_d_held = 0           !! this day's held sweeps
+      !! the run's totals: broken iterations and their days; of the broken, those the loop went on from (watch) and
+      !! those held; held because not converged (hold converged); days with a held sweep
+      integer :: sd_h_broken = 0, sd_h_bdays = 0, sd_h_seen = 0, sd_h_held = 0, sd_h_wait = 0, sd_h_hdays = 0
+      integer :: sd_h_lastb = 0, sd_h_lasth = 0
 
       !! ---- PFAS down-coupling (M4b): SWAT+ leaching -> GWT SRC mass source --
       integer :: n_leach = 0        !! number of HRU->SRC-cell leaching links
@@ -956,6 +973,14 @@
           ", most in one day ", sd_max_sweeps, "; trials ", sd_tot_trials, "; days under the mean rule ", sd_meandays
         write (*,'(a,i0,a,i0)') "   same-day: inflow values compared between the committed pass and the last trial ", &
           sd_tot_nval, ", differing ", sd_tot_ndiff
+        if (sd_hold /= 0) then
+          !! TWO-WAY-SD-NONCONV: each total checks against mf6_sameday_hold.out (rows by kind; days by the day column)
+          write (*,'(a,i0,a,i0,a,i0,a,i0,a,i0,a,i0,a)') "   same-day hold: broken flow iterations ", sd_h_broken, " on ", &
+            sd_h_bdays, " days; the loop went on from ", sd_h_seen, " of them and held ", sd_h_held, &
+            "; held because not converged ", sd_h_wait, "; days with a held sweep ", sd_h_hdays, &
+            " (rows: mf6_sameday_hold.out)"
+          if (sd_h_iu /= 0) close (sd_h_iu)
+        end if
         if (sd_iu /= 0) close (sd_iu)
         if (sd_sw_iu /= 0) close (sd_sw_iu)
         if (sd_tr_iu /= 0) close (sd_tr_iu)
@@ -1748,7 +1773,11 @@
       !!                                                       trial and the inflows last pushed; auto = the longest chain of
       !!                                                       D plus 2; 0 = never
       !!   wait_s     1..3600              (default 600)       the parent's bound on one trial child
-      !!   plant      none | second_push | drop_channel | inproc_trial | replay_prev | child_open | child_write
+      !!   hold       off | watch | healthy | converged (default off)  exchange sameday only: what the loop does after a
+      !!                                                       flow iteration that is broken (healthy) or broken or not
+      !!                                                       converged (converged); watch records the test only. It is
+      !!                                                       not in the mode line: sameday_setup prints its own line
+      !!   plant      none | second_push | drop_channel | inproc_trial | replay_prev | child_open | child_write | break_iter
       use iso_fortran_env, only : int64
       implicit none
       character(len=64) :: hx, key, val
@@ -1828,9 +1857,22 @@
         case ("wait_s")
           read (val,*,iostat=ios) sd_wait
           if (ios == 0 .and. (sd_wait < 1 .or. sd_wait > 3600)) ios = 1
+        case ("hold")
+          select case (trim(val))
+          case ("off")
+            sd_hold = 0
+          case ("watch")
+            sd_hold = 1
+          case ("healthy")
+            sd_hold = 2
+          case ("converged")
+            sd_hold = 3
+          case default
+            ios = 1
+          end select
         case ("plant")
           select case (trim(val))
-          case ("none", "second_push", "drop_channel", "inproc_trial", "replay_prev", "child_open", "child_write")
+          case ("none", "second_push", "drop_channel", "inproc_trial", "replay_prev", "child_open", "child_write", "break_iter")
             sd_plant = val(1:len(sd_plant))
           case default
             ios = 1
@@ -1850,7 +1892,12 @@
         "mf6_sameday.con: trial_rule is for exchange sameday (a trial under exchange lagged applies the volume)")
       if (.not. sd_same .and. sd_trace_from > 0) call coupler_fatal("mf6_sameday.con: trace_from needs exchange sameday")
       if (.not. sd_same) sd_prop = .false.
+      if (.not. sd_same .and. sd_hold /= 0) call coupler_fatal( &
+        "mf6_sameday.con: hold is for exchange sameday (the lagged mode has no exchange loop to hold)")
       select case (trim(sd_plant))
+      case ("break_iter")
+        if (.not. sd_same .or. sd_hold == 0) call coupler_fatal( &
+          "mf6_sameday.con: plant break_iter needs exchange sameday and hold watch, healthy or converged")
       case ("second_push")
         if (sd_same) call coupler_fatal("mf6_sameday.con: plant second_push needs exchange lagged")
       case ("drop_channel")
@@ -1909,6 +1956,8 @@
       character(len=64) :: addr
       integer :: i, in, e, k, g, iob, ios, nthr, nper, inats, ncha, nres, noth, ndrop, ic
       logical :: found, changed
+      real(c_double), pointer :: ztop(:), zbot(:)
+      character(len=300) :: hmsg
 
       if (.not. sd_on) return
       if (.not. (drv_ready .and. bf_ready)) call coupler_fatal( &
@@ -1945,6 +1994,32 @@
       sd_cap = min(sd_cap, sd_mxiter(1))       !! MF6 sizes its per-iteration arrays by MXITER
       if (trim(sd_plant) == "second_push" .and. sd_mxiter(1) < 2) call coupler_fatal( &
         "same-day: plant second_push needs a flow MXITER above 1")
+
+      !! --- TWO-WAY-SD-NONCONV: the bound of the hold rule's test, from the grid (DIS/TOP and DIS/BOT hold one value for
+      !!     each active cell) ---
+      hmsg = ""
+      if (sd_hold /= 0) then
+        sd_h_nodes = mf6_int_scalar("MODFLOW_SFR/DIS/NODES", found)
+        if (.not. found .or. sd_h_nodes < 1) call coupler_fatal("same-day: hold: cannot read MF6 variable MODFLOW_SFR/DIS/NODES")
+        sd_h_nodesuser = mf6_int_scalar("MODFLOW_SFR/DIS/NODESUSER", found)
+        if (.not. found) call coupler_fatal("same-day: hold: cannot read MF6 variable MODFLOW_SFR/DIS/NODESUSER")
+        cp = c_null_ptr
+        ios = p_get_value_ptr_double("MODFLOW_SFR/DIS/TOP"//c_null_char, cp)
+        if (ios /= 0 .or. .not. c_associated(cp)) call coupler_fatal("same-day: hold: cannot read MF6 variable MODFLOW_SFR/DIS/TOP")
+        call c_f_pointer(cp, ztop, [sd_h_nodes])
+        cp = c_null_ptr
+        ios = p_get_value_ptr_double("MODFLOW_SFR/DIS/BOT"//c_null_char, cp)
+        if (ios /= 0 .or. .not. c_associated(cp)) call coupler_fatal("same-day: hold: cannot read MF6 variable MODFLOW_SFR/DIS/BOT")
+        call c_f_pointer(cp, zbot, [sd_h_nodes])
+        sd_ztop = maxval(ztop(1:sd_h_nodes)); sd_zbot = minval(zbot(1:sd_h_nodes))
+        sd_span = sd_ztop - sd_zbot
+        if (.not. (sd_span > 0.0_c_double .and. sd_span <= huge(sd_span))) call coupler_fatal( &
+          "same-day: hold: the flow model's vertical span (largest cell top minus smallest cell bottom) is not a positive number")
+        write (hmsg,'(a,a,a,f0.3,a,f0.3,a,f0.3,a,i0,a)') " MF6 COUPLER: same-day hold ", &
+          trim(merge("watch    ", merge("healthy  ", "converged", sd_hold == 2), sd_hold == 1)), &
+          ": a flow iteration is broken when its largest head change is not finite or above the span ", sd_span, &
+          " m (largest cell top ", sd_ztop, " m, smallest cell bottom ", sd_zbot, " m, ", sd_h_nodes, " active cells)"
+      end if
 
       !! --- one MF6 time step per coupled day: no ATS, NSTP = 1 in every stress period ---
       inats = mf6_int_scalar("TDIS/INATS", found)
@@ -2081,6 +2156,19 @@
             "SFR's gains and losses in its reaches in the newest flow iteration and the share of its water passed on)"
           flush (sd_tr_iu)
         end if
+        if (sd_hold /= 0) then
+          !! TWO-WAY-SD-NONCONV: one row for each flow iteration the test calls broken, or that the loop held
+          write (*,'(a)') trim(hmsg)
+          open (newunit=sd_h_iu, file="mf6_sameday_hold.out", status="replace", action="write")
+          write (sd_h_iu,'(a)') trim(adjustl(hmsg))
+          write (sd_h_iu,'(a)') "day sweep kind dv_m inner nbad node head_m top_m bot_m   (TWO-WAY-SD-NONCONV, per flow " // &
+            "iteration that is broken or held: sweep = flow outer iterations so far this day; kind = seen (broken, the " // &
+            "loop went on: hold watch), held (broken, no exchange pulled and no trial run) or wait (not broken, not " // &
+            "converged, held: hold converged); dv = the iteration's largest head change; inner = its linear " // &
+            "iterations; nbad = active cells whose head is not finite or more than one span outside the grid; node " // &
+            "head top bot = the worst such cell by user node, 0 = none)"
+          flush (sd_h_iu)
+        end if
       end if
       end subroutine sameday_setup
 
@@ -2165,7 +2253,8 @@
       integer :: istat, ios, k, nit, cv, gmax, meanpush, kind
       integer(c_int) :: one, conv
       real(c_double) :: tnow, tprev, tday, dt0, dmax
-      logical :: within, pushed
+      logical :: within, pushed, held, found
+      integer :: it0
       character(len=300) :: msg
 
       mf6_daycount = mf6_daycount + 1          !! the day is counted here; mf6_coupler_step only closes it
@@ -2190,33 +2279,38 @@
         if (ios /= 0) call coupler_fatal("same-day: MF6 prepare_solve failed for solution 1")
         conv = 0_c_int; pushed = .false.; dmax = 0.0_c_double; gmax = -1; meanpush = 0
         sd_d_plain = .not. sd_prop; sd_d_nconf = 0
+        held = .false.
         do
-          !! a trial of phase 2 under the exchange now in bf_chan (yesterday's before the first solve)
-          kind = merge(1, 0, sd_d_plain)
-          sd_share_now = .not. sd_d_plain
-          call run_trial (mf6_daycount)
-          sd_share_now = .false.
-          if (pushed) then
-            call inflow_change (sd_hin_new, sd_hin_push, dmax, gmax, within)
-            call sweep_record (int(conv), meanpush, kind, dmax, gmax)
-            if (conv == 1_c_int .and. within) then
-              if (kind == 1) exit             !! a trial that applied the volume: the committed pass replays it
-              !! a share trial passed: the trial that applies the volume under the same exchange decides. It is the
-              !! day's last trial if it passes. If it does not, the share trials go on as if it had not run: the two
-              !! rules differ by the part of the tolerance the share trial left, summed down a chain, and that part
-              !! falls as the loop goes on. After sd_conf_max such trials in a day the day's remaining trials apply
-              !! the volume, and the last of them is pushed
-              sd_hin_keep(:) = sd_hin_new(:)
-              call run_trial (mf6_daycount)
+          !! TWO-WAY-SD-NONCONV: after a held iteration there is no new exchange, so no trial and no test: the loop goes
+          !! straight to the cap check and the next solve. Without the hold key held is never true
+          if (.not. held) then
+            !! a trial of phase 2 under the exchange now in bf_chan (yesterday's before the first solve)
+            kind = merge(1, 0, sd_d_plain)
+            sd_share_now = .not. sd_d_plain
+            call run_trial (mf6_daycount)
+            sd_share_now = .false.
+            if (pushed) then
               call inflow_change (sd_hin_new, sd_hin_push, dmax, gmax, within)
-              call sweep_record (int(conv), meanpush, 2, dmax, gmax)
-              if (within) exit
-              sd_d_nconf = sd_d_nconf + 1
-              if (sd_d_nconf >= sd_conf_max) then
-                sd_d_plain = .true.
-              else
-                sd_hin_new(:) = sd_hin_keep(:)
+              call sweep_record (int(conv), meanpush, kind, dmax, gmax)
+              if (conv == 1_c_int .and. within) then
+                if (kind == 1) exit             !! a trial that applied the volume: the committed pass replays it
+                !! a share trial passed: the trial that applies the volume under the same exchange decides. It is the
+                !! day's last trial if it passes. If it does not, the share trials go on as if it had not run: the two
+                !! rules differ by the part of the tolerance the share trial left, summed down a chain, and that part
+                !! falls as the loop goes on. After sd_conf_max such trials in a day the day's remaining trials apply
+                !! the volume, and the last of them is pushed
+                sd_hin_keep(:) = sd_hin_new(:)
+                call run_trial (mf6_daycount)
                 call inflow_change (sd_hin_new, sd_hin_push, dmax, gmax, within)
+                call sweep_record (int(conv), meanpush, 2, dmax, gmax)
+                if (within) exit
+                sd_d_nconf = sd_d_nconf + 1
+                if (sd_d_nconf >= sd_conf_max) then
+                  sd_d_plain = .true.
+                else
+                  sd_hin_new(:) = sd_hin_keep(:)
+                  call inflow_change (sd_hin_new, sd_hin_push, dmax, gmax, within)
+                end if
               end if
             end if
           end if
@@ -2227,22 +2321,37 @@
               ", solution 1: the exchange loop did not close in ", sd_d_sweeps, " sweeps (MF6 converged flag ", int(conv), &
               "; largest inflow change ", dmax, " m3 at the channel with gis ", gmax, "; channels outside the tolerance ", &
               sd_d_nout, ")"
+            if (sd_hold /= 0) write (msg(len_trim(msg)+1:),'(a,i0,a,l1)') "; held sweeps of the day ", sd_d_held, &
+              ", held at the stop ", held
             call sd_write_row                   !! after the message: the row's writer clears the day's counts
             call coupler_fatal(trim(msg))
           end if
-          if (pushed .and. sd_mean_from > 0 .and. sd_d_sweeps >= sd_mean_from) then
-            !! a day not closed in the longest chain's length: from here the push is the mean of the newest trial and the
-            !! inflows MF6 last used (under-relaxation by one half). The loop's test is the same either way.
-            sd_hin_push(:) = 0.5_c_double * (sd_hin_new(:) + sd_hin_push(:))
-            sd_d_mean = 1; meanpush = 1
-          else
-            sd_hin_push(:) = sd_hin_new(:)
-            meanpush = 0
+          if (.not. held) then
+            !! the mean rule counts the sweeps a trial fed (sd_d_fed): with no hold that is the sweep count
+            if (pushed .and. sd_mean_from > 0 .and. sd_d_fed >= sd_mean_from) then
+              !! a day not closed in the longest chain's length: from here the push is the mean of the newest trial and
+              !! the inflows MF6 last used (under-relaxation by one half). The loop's test is the same either way.
+              sd_hin_push(:) = 0.5_c_double * (sd_hin_new(:) + sd_hin_push(:))
+              sd_d_mean = 1; meanpush = 1
+            else
+              sd_hin_push(:) = sd_hin_new(:)
+              meanpush = 0
+            end if
+            call drive_apply (sd_hin_push, .false.)
+            sd_d_fed = sd_d_fed + 1
           end if
-          call drive_apply (sd_hin_push, .false.)
           sd_d_sweeps = sd_d_sweeps + 1
+          it0 = 0
+          if (sd_hold /= 0) it0 = mf6_int_scalar("SLN_1/ITERTOT_TIMESTEP", found)
           ios = p_solve(one, conv)
           if (ios /= 0) call coupler_fatal("same-day: MF6 solve failed for solution 1")
+          if (sd_hold /= 0) then
+            call sd_health (int(conv), it0, held)
+            if (held) then
+              sd_d_held = sd_d_held + 1
+              cycle                             !! SFR keeps the inflows it has; bf_chan keeps the last pulled exchange
+            end if
+          end if
           sd_bf_old(:) = bf_chan(:)
           call pull_exchange                    !! SFR's exchange after this iteration, for the next trial
           pushed = .true.
@@ -2558,7 +2667,114 @@
       implicit none
       sd_d_sweeps = 0; sd_d_trials = 0; sd_d_mean = 0; sd_d_gmax = -1; sd_d_nval = 0; sd_d_ndiff = 0; sd_d_nout = 0
       sd_d_it(:) = 0; sd_d_cv(:) = -1; sd_d_dmax = 0.0_c_double
+      sd_d_fed = 0; sd_d_held = 0
       end subroutine sd_day_reset
+
+      !! ================================================================
+      subroutine sd_health (conv, it0, held)
+      !! TWO-WAY-SD-NONCONV: the test on the flow iteration just solved (sweep sd_d_sweeps of this day), its row in
+      !! mf6_sameday_hold.out and the run's counts. MF6 keeps each outer iteration's largest head change in SLN_1/HNCG,
+      !! indexed by the iteration of the time step, which is the sweep: the XMI's solve() counts its calls from
+      !! prepare_solve on and passes that count to the solution. The pointers are taken at each call: MF6 reallocates
+      !! HNCG when it reads its solver options, and a call is cheap beside a solve.
+      implicit none
+      integer, intent(in) :: conv         !! MF6's converged flag of the iteration
+      integer, intent(in) :: it0          !! the solution's linear iterations of this time step before the solve
+      logical, intent(out) :: held
+      type(c_ptr) :: cp
+      real(c_double), pointer :: hncg(:), x(:), ztop(:), zbot(:)
+      integer(c_int), pointer :: nu(:)
+      real(c_double) :: dv, far, d, hw, tw, bw
+      integer :: ios, i, nbad, iw, node, inner
+      logical :: broken, found
+      character(len=4) :: kind
+
+      held = .false.
+      cp = c_null_ptr
+      ios = p_get_value_ptr_double("SLN_1/HNCG"//c_null_char, cp)
+      if (ios /= 0 .or. .not. c_associated(cp)) call coupler_fatal("same-day: hold: cannot read MF6 variable SLN_1/HNCG")
+      call c_f_pointer(cp, hncg, [sd_mxiter(1)])
+      if (sd_d_sweeps < 1 .or. sd_d_sweeps > sd_mxiter(1)) call coupler_fatal( &
+        "same-day: hold: the sweep is outside the flow solution's MXITER")
+      dv = hncg(sd_d_sweeps)
+      broken = .not. (abs(dv) <= sd_span)        !! true for a NaN too
+      !! planted (control K6): the test reads broken once, on day 3 after sweep 2, on an iteration that is not
+      if (trim(sd_plant) == "break_iter" .and. mf6_daycount == 3 .and. sd_d_sweeps == 2) broken = .true.
+      if (broken) then
+        held = (sd_hold >= 2)
+        kind = merge("held", "seen", held)
+      else
+        held = (sd_hold == 3 .and. conv /= 1)
+        kind = "wait"
+      end if
+      if (.not. (broken .or. held)) return
+
+      sd_h_broken = sd_h_broken + merge(1, 0, broken)
+      if (broken .and. sd_h_lastb /= mf6_daycount) then
+        sd_h_bdays = sd_h_bdays + 1; sd_h_lastb = mf6_daycount
+      end if
+      if (broken .and. .not. held) sd_h_seen = sd_h_seen + 1
+      if (broken .and. held) sd_h_held = sd_h_held + 1
+      if (held .and. .not. broken) sd_h_wait = sd_h_wait + 1
+      if (held .and. sd_h_lasth /= mf6_daycount) then
+        sd_h_hdays = sd_h_hdays + 1; sd_h_lasth = mf6_daycount
+      end if
+
+      inner = mf6_int_scalar("SLN_1/ITERTOT_TIMESTEP", found) - it0
+      if (.not. found) inner = -1
+      !! the heads as the iteration left them: how many lie outside anything a head of this grid can be, and the worst
+      nbad = 0; iw = 0; far = 0.0_c_double
+      cp = c_null_ptr
+      ios = p_get_value_ptr_double("MODFLOW_SFR/X"//c_null_char, cp)
+      if (ios /= 0 .or. .not. c_associated(cp)) call coupler_fatal("same-day: hold: cannot read MF6 variable MODFLOW_SFR/X")
+      call c_f_pointer(cp, x, [sd_h_nodes])
+      do i = 1, sd_h_nodes
+        if (.not. (abs(x(i)) <= huge(far))) then
+          nbad = nbad + 1
+          if (far < huge(far)) then
+            far = huge(far); iw = i
+          end if
+        else
+          d = max(x(i) - (sd_ztop + sd_span), (sd_zbot - sd_span) - x(i))
+          if (d > 0.0_c_double) then
+            nbad = nbad + 1
+            if (d > far) then
+              far = d; iw = i
+            end if
+          end if
+        end if
+      end do
+      node = 0; hw = 0.0_c_double; tw = 0.0_c_double; bw = 0.0_c_double
+      if (iw > 0) then
+        node = iw
+        if (sd_h_nodes < sd_h_nodesuser) then
+          cp = c_null_ptr
+          ios = p_get_value_ptr_int("MODFLOW_SFR/DIS/NODEUSER"//c_null_char, cp)
+          if (ios == 0 .and. c_associated(cp)) then
+            call c_f_pointer(cp, nu, [sd_h_nodes])
+            node = int(nu(iw))
+          else
+            node = -iw                            !! the reduced node, marked: the map to user nodes was not readable
+          end if
+        end if
+        hw = x(iw)
+        cp = c_null_ptr
+        ios = p_get_value_ptr_double("MODFLOW_SFR/DIS/TOP"//c_null_char, cp)
+        if (ios == 0 .and. c_associated(cp)) then
+          call c_f_pointer(cp, ztop, [sd_h_nodes]); tw = ztop(iw)
+        end if
+        cp = c_null_ptr
+        ios = p_get_value_ptr_double("MODFLOW_SFR/DIS/BOT"//c_null_char, cp)
+        if (ios == 0 .and. c_associated(cp)) then
+          call c_f_pointer(cp, zbot, [sd_h_nodes]); bw = zbot(iw)
+        end if
+      end if
+      if (sd_h_iu /= 0) then
+        write (sd_h_iu,'(i0,1x,i0,1x,a,1x,es16.8e3,3(1x,i0),1x,es16.8e3,2(1x,f0.3))') mf6_daycount, sd_d_sweeps, kind, dv, &
+          inner, nbad, node, hw, tw, bw
+        flush (sd_h_iu)
+      end if
+      end subroutine sd_health
 
       subroutine fpe_off(saved)
       !! The engine is built with -fpe0 (trap on invalid/divzero/overflow),

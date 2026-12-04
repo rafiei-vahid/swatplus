@@ -389,7 +389,7 @@
             pcom(j)%fert_fut(ifrt)%day_fert = Int (d_tbl%act(iac)%const2)
               
           !tillage
-          case ("till")
+          case ("till", "tillage")
             j = d_tbl%act(iac)%ob_num
             if (j == 0) j = ob_cur
             

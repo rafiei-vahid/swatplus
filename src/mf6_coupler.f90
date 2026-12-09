@@ -845,6 +845,7 @@
       integer :: iu, ios, e, n, cell, kind, gis, i, r, nc, nw, maxbound, imover, nodes, nodesuser, mg1, mg2, est, more
       integer, allocatable :: nob(:)
       logical :: have_map, have_pkg, found, eof
+      character(len=320) :: onl, pll
       character(len=64) :: hx
       character(len=32) :: env
       character(len=400) :: msg
@@ -1057,22 +1058,35 @@
       drn_r_pull = 0.0_c_double; drn_r_give = 0.0_c_double; drn_r_given = 0.0_c_double
       allocate (drn_r_pull_yr(drn_nrecv), drn_r_given_yr(drn_nrecv))
       drn_r_pull_yr = 0.0_drn_qp; drn_r_given_yr = 0.0_drn_qp
+      !! The ON line and the plant's line head every print file of the route, so a file read alone names its run
+      !! (Lane S's read of the draft, 2026-12-09): line 1 the ON line of stdout, line 2 the plant, line 3 the columns.
+      write (onl,'(a,a,a,i0,a,i0,a,i0,a,i0,a,i0,a)') "MF6 COUPLER: drain return ON (mf6_drain.map sha256 ", hx, ", ", drn_n, &
+        " rows: ", drn_nrc, " to ", drn_nch, " channels, ", drn_nrw, " to ", drn_nwb, " water bodies)"
+      pll = "MF6 COUPLER: drain return PLANT none"
+      if (drn_nogive) pll = "MF6 COUPLER: drain return PLANT drain_nogive (the receivers are given nothing)"
       open (newunit=drn_iu_day, file="mf6_drain_day.out", status="replace", action="write")
+      write (drn_iu_day,'(a)') trim(onl)
+      write (drn_iu_day,'(a)') trim(pll)
       write (drn_iu_day,'(a)') "day pulled_m3 to_channels_m3 to_water_bodies_m3 rows_flowing given_channels_m3 " // &
         "given_water_bodies_m3"
       open (newunit=drn_iu_cells, file="mf6_drain_cells.out", status="replace", action="write")
+      write (drn_iu_cells,'(a)') trim(onl)
+      write (drn_iu_cells,'(a)') trim(pll)
       write (drn_iu_cells,'(a)') "year n cell kind gis m3 days_flowing"
       open (newunit=drn_iu_recv, file="mf6_drain_recv.out", status="replace", action="write")
+      write (drn_iu_recv,'(a)') trim(onl)
+      write (drn_iu_recv,'(a)') trim(pll)
       write (drn_iu_recv,'(a)') "year kind gis pulled_m3 given_m3 pending_m3"
       if (drn_rday) then
         open (newunit=drn_iu_rday, file="mf6_drain_recv_day.out", status="replace", action="write")
+        write (drn_iu_rday,'(a)') trim(onl)
+        write (drn_iu_rday,'(a)') trim(pll)
         write (drn_iu_rday,'(a)') "day kind gis pulled_m3 given_m3"
       end if
       drn_ready = .true.
-      write (*,'(a,a,a,i0,a,i0,a,i0,a,i0,a,i0,a)') " MF6 COUPLER: drain return ON (mf6_drain.map sha256 ", hx, ", ", drn_n, &
-        " rows: ", drn_nrc, " to ", drn_nch, " channels, ", drn_nrw, " to ", drn_nwb, " water bodies)"
+      write (*,'(1x,a)') trim(onl)
       if (drn_rday) write (*,'(a)') " MF6 COUPLER: drain return prints every receiver every day (mf6_drain_recv_day.out)"
-      if (drn_nogive) write (*,'(a)') " MF6 COUPLER: drain return PLANT drain_nogive (the receivers are given nothing)"
+      if (drn_nogive) write (*,'(1x,a)') trim(pll)
       end subroutine mf6_drain_setup
 
       !! ================================================================

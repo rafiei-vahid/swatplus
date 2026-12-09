@@ -21,8 +21,9 @@
       use maximum_data_module
       use pfas_module, only : npfas
       use pfas_cha_module, only : pfas_src_load, pfdiag_src
-      use mf6_coupler, only : mf6_baseflow_active, mf6_channel_baseflow, &
-                              mf6_pfas_disch_active, mf6_channel_pfas, mf6_pfas_compound
+      use mf6_coupler, only : mf6_baseflow_active, mf6_channel_exchange, &
+                              mf6_pfas_disch_active, mf6_channel_pfas, mf6_pfas_compound, &
+                              mf6_note_unmet, mf6_drain_active, mf6_drain_channel
 
       implicit none
 
@@ -48,6 +49,7 @@
       real :: gw_cs_in !kg            |constituent loading to channel from aquifer
       real :: seep_mass !kg            |salt mass in seepage water
       integer :: ipf                 !none          |PFAS compound counter
+      real :: drn_inflo              !m3            |MF6 drain water given to this channel today
       real :: salt_conc(8) = 0.       !kg            |salt concentration in channel water
       real :: cs_conc(8) = 0.         !kg            |constituent concentration in channel water
 !! initialized locals => implicit SAVE => shared across threads (see res_hydro.f90)
@@ -132,10 +134,16 @@
       end if
             
       !! MF6 coupling: groundwater<->stream exchange supplied by MODFLOW 6
-      !! (from the previous day's MF6 solve).  Replaces the native SWAT+
-      !! aquifer return flow so baseflow is not double counted.
+      !! (from the previous day's MF6 solve).  MF6 REPLACES the native SWAT+
+      !! aquifer return at channels by two skips: command_object adds no
+      !! aquifer hydrograph to a channel's hin while this is active (Q1130;
+      !! before that fix the aquifer.con return was still in ht1 and this
+      !! block ADDED MF6 baseflow on top), and the aqu_cha.lin branch below
+      !! is not taken. A loss larger than the channel's water is floored at 0
+      !! and the unmet part is carried back to MF6 (mf6_coupler carry_back_unmet).
       if (mf6_baseflow_active()) then
-        aqu_inflo = real(mf6_channel_baseflow(int(ob(icmd)%gis_id)))   !m3/day, +ve=gain
+        !! Q1167: mf6_channel_exchange is mf6_channel_baseflow outside a same-day trial under the share rule
+        aqu_inflo = real(mf6_channel_exchange(int(ob(icmd)%gis_id), ht1%flo))   !m3/day, +ve=gain
         chsd_d(ich)%aqu_in = aqu_inflo / 86400.
         chsd_d(ich)%aqu_in_mm = aqu_inflo / (10. * ob(icmd)%area_ha)
         if (aqu_inflo > 0.) then
@@ -150,11 +158,18 @@
             !! the day's inflow volume, so the gain is spread evenly over the
             !! steps. Measured on a one-channel deck with zero upstream inflow
             !! (2026-11-22): in 1418.69 m3/day, out 0, storage change 0.
+            !! Q1167: the same-day loop needs this branch too; without it the channel's water jumps as its inflow
+            !! crosses 1.e-6 m3 and the loop cannot close across a jump.
             ob(icmd)%tsin(:) = ob(icmd)%tsin(:) + aqu_inflo / real(size(ob(icmd)%tsin))
           end if
         end if
         ht1%flo = ht1%flo + aqu_inflo          !! +ve adds baseflow, -ve seepage
-        if (ht1%flo < 0.) ht1%flo = 0.
+        !! the channel cannot carry negative flow; the part of MF6's loss it could not supply
+        !! is recorded and taken back from MF6 at its next step (Q1130), so it is not created
+        if (ht1%flo < 0.) then
+          call mf6_note_unmet (int(ob(icmd)%gis_id), -ht1%flo)
+          ht1%flo = 0.
+        end if
         !! groundwater PFAS discharge (kg/day) from MF6 GWT into the channel
         if (mf6_pfas_disch_active() .and. npfas > 0 .and. cs_db%num_tot > 0) then
           ipf = mf6_pfas_compound()
@@ -186,6 +201,19 @@
             hcs1%cs(ics) = hcs1%cs(ics) + gw_cs_in !kg
           end do
           aq_ch(iaq)%ch(iaq_ch)%flo_fr = 0.
+        end if
+      end if
+
+      !! MF6 drain return route: the water MODFLOW 6's surface drains took from the aquifer on the coupled day before,
+      !! over the cells mf6_drain.map gives to this channel. It is added AFTER the stream exchange and its floor, so both
+      !! act on the numbers they act on without the route, and aqu_in stays the stream exchange alone. Flow only. The
+      !! call counts the water as given (mf6_coupler: mf6_drain_channel). Spread evenly over the day's steps, as a
+      !! same-day gain into an empty channel is above.
+      if (mf6_drain_active()) then
+        drn_inflo = real(mf6_drain_channel(int(ob(icmd)%gis_id)))   !m3 of the day
+        if (drn_inflo > 0.) then
+          ob(icmd)%tsin(:) = ob(icmd)%tsin(:) + drn_inflo / real(size(ob(icmd)%tsin))
+          ht1%flo = ht1%flo + drn_inflo
         end if
       end if
       

@@ -297,6 +297,30 @@
       !! those held; held because not converged (hold converged); days with a held sweep
       integer :: sd_h_broken = 0, sd_h_bdays = 0, sd_h_seen = 0, sd_h_held = 0, sd_h_wait = 0, sd_h_hdays = 0
       integer :: sd_h_lastb = 0, sd_h_lasth = 0
+      !! MF6 coupling step 5: the cycle rule of the exchange loop (key cycle of mf6_sameday.con). On some days MODFLOW 6's
+      !! own outer iteration goes back and forth between two states inside its closure, each one flagged converged; SFR's
+      !! exchange then takes two values, the trial takes two values a fixed distance apart, and the loop's test can never
+      !! pass. With the key, after a test that did not close the day the loop compares the newest trial T(n) with the
+      !! first trials of the two tests before: BACK = T(n) is within the loop's own tolerance of T(n-2) at every driven
+      !! channel; FORTH = T(n) is outside that tolerance of T(n-1) at one channel at least. A test under the mean rule,
+      !! after an iteration MODFLOW 6 flagged converged, with the three trials of one kind, that is BACK and FORTH adds one
+      !! to the day's run; any other test sets the run to 0. When the run reaches sd_cyc_need and the cycle's size G (the
+      !! largest per-channel distance between T(n) and T(n-1)) is at or under the key's value, the day closes by cycle:
+      !! the trial that applies the volume under the exchange in hand is the day's last, and the day has a row in
+      !! mf6_sameday_cycle.out. Over the value the loop goes on to its cap and the stop names the cycle. Without the key
+      !! nothing here is computed or printed. Registration: documents/ops/mf6-coupling-step5-2026-12-09/README.md
+      !! (SWATGenX repo).
+      real(c_double) :: sd_cycle = 0.0_c_double          !! the key's value, m3 per channel-day; 0 = no key
+      integer, parameter :: sd_cyc_need = 8              !! tests in a row
+      real(c_double), allocatable :: sd_cyc_t1(:), sd_cyc_t2(:)   !! the first trials of the test before and of the one before it
+      integer :: sd_cyc_n = 0            !! this day's trials held in sd_cyc_t1 and sd_cyc_t2 (0, 1 or 2)
+      integer :: sd_cyc_k1 = -1, sd_cyc_k2 = -1          !! their kinds
+      integer :: sd_cyc_run = 0          !! this day's tests in a row that were BACK and FORTH
+      real(c_double) :: sd_cyc_g = 0.0_c_double          !! G of the newest such test
+      integer :: sd_cyc_gg = -1          !! and its channel
+      integer :: sd_cyc_iu = 0           !! mf6_sameday_cycle.out, as sd_iu
+      integer :: sd_cyc_days = 0         !! the run's days closed by cycle
+      real(c_double) :: sd_cyc_gmax = 0.0_c_double       !! and the largest G among them
 
       !! ---- PFAS down-coupling (M4b): SWAT+ leaching -> GWT SRC mass source --
       integer :: n_leach = 0        !! number of HRU->SRC-cell leaching links
@@ -1572,6 +1596,12 @@
             " (rows: mf6_sameday_hold.out)"
           if (sd_h_iu /= 0) close (sd_h_iu)
         end if
+        if (sd_cycle > 0.0_c_double) then
+          !! MF6 coupling step 5: the count checks against the rows of mf6_sameday_cycle.out
+          write (*,'(a,i0,a,es12.5,a)') "   same-day cycle: days closed by cycle ", sd_cyc_days, "; largest cycle ", &
+            sd_cyc_gmax, " m3 (rows: mf6_sameday_cycle.out)"
+          if (sd_cyc_iu /= 0) close (sd_cyc_iu)
+        end if
         if (sd_iu /= 0) close (sd_iu)
         if (sd_sw_iu /= 0) close (sd_sw_iu)
         if (sd_tr_iu /= 0) close (sd_tr_iu)
@@ -2378,6 +2408,10 @@
       !!                                                       flow iteration that is broken (healthy) or broken or not
       !!                                                       converged (converged); watch records the test only. It is
       !!                                                       not in the mode line: sameday_setup prints its own line
+      !!   cycle      real > 0, m3         (no default: off when absent)  exchange sameday only: a two-state cycle of the
+      !!                                                       trials held for 8 tests, at or under this size at every
+      !!                                                       channel, closes the day on record. Not in the mode line:
+      !!                                                       sameday_setup prints its own line. Once only
       !!   plant      none | second_push | drop_channel | inproc_trial | replay_prev | child_open | child_write | break_iter
       use iso_fortran_env, only : int64
       implicit none
@@ -2390,8 +2424,8 @@
       type(c_funptr) :: fp
       integer(int64) :: nb
       integer :: iu, ios, ix, i
-      logical :: have, rule_set
-      rule_set = .false.
+      logical :: have, rule_set, cyc_set
+      rule_set = .false.; cyc_set = .false.
       inquire (file="mf6_sameday.con", exist=have)
       if (.not. have) then
         sd_mode = " MF6 COUPLER: same-day OFF (no mf6_sameday.con)"
@@ -2471,6 +2505,14 @@
           case default
             ios = 1
           end select
+        case ("cycle")
+          if (cyc_set) call coupler_fatal("mf6_sameday.con: key cycle is given twice")
+          cyc_set = .true.
+          read (val,*,iostat=ios) sd_cycle
+          if (ios == 0) then
+            if (.not. (sd_cycle > 0.0_c_double .and. sd_cycle <= huge(sd_cycle))) ios = 1
+          end if
+          if (ios /= 0) sd_cycle = 0.0_c_double
         case ("plant")
           select case (trim(val))
           case ("none", "second_push", "drop_channel", "inproc_trial", "replay_prev", "child_open", "child_write", "break_iter")
@@ -2495,6 +2537,8 @@
       if (.not. sd_same) sd_prop = .false.
       if (.not. sd_same .and. sd_hold /= 0) call coupler_fatal( &
         "mf6_sameday.con: hold is for exchange sameday (the lagged mode has no exchange loop to hold)")
+      if (.not. sd_same .and. cyc_set) call coupler_fatal( &
+        "mf6_sameday.con: cycle is for exchange sameday (the lagged mode has no exchange loop to close)")
       select case (trim(sd_plant))
       case ("break_iter")
         if (.not. sd_same .or. sd_hold == 0) call coupler_fatal( &
@@ -2559,6 +2603,8 @@
       logical :: found, changed
       real(c_double), pointer :: ztop(:), zbot(:)
       character(len=300) :: hmsg
+      character(len=400) :: cmsg         !! step 5: the cycle key's own line
+      character(len=80) :: k3txt         !! step 5: the sweeps header's clause for kind 3, empty without the key
 
       if (.not. sd_on) return
       if (.not. (drv_ready .and. bf_ready)) call coupler_fatal( &
@@ -2709,6 +2755,10 @@
 
       allocate (sd_hin_new(size(drv_hin)), sd_hin_push(size(drv_hin)), sd_hin_keep(size(drv_hin)))
       sd_hin_new = 0.0_c_double; sd_hin_push = 0.0_c_double; sd_hin_keep = 0.0_c_double
+      if (sd_cycle > 0.0_c_double) then
+        allocate (sd_cyc_t1(size(drv_hin)), sd_cyc_t2(size(drv_hin)))
+        sd_cyc_t1 = 0.0_c_double; sd_cyc_t2 = 0.0_c_double
+      end if
       allocate (sd_bf_old(0:max_gis)); sd_bf_old = 0.0_c_double
       allocate (sd_gain(0:max_gis), sd_loss(0:max_gis), sd_supply(0:max_gis), sd_share(0:max_gis), sd_shared(0:max_gis))
       sd_gain = 0.0_c_double; sd_loss = 0.0_c_double; sd_supply = 0.0_c_double; sd_share = 1.0_c_double
@@ -2739,13 +2789,16 @@
       flush (sd_iu)
       if (sd_same) then
         !! one row per test of the loop: what the day's row cannot show is how the change fell from sweep to sweep
+        k3txt = ""
+        if (sd_cycle > 0.0_c_double) k3txt = "; 3 the trial that applies the volume when the day closes by cycle"
         open (newunit=sd_sw_iu, file="mf6_sameday_sweeps.out", status="replace", action="write")
         write (sd_sw_iu,'(a)') "day sweep trials conv mean dmax_m3 dmax_gis nout kind   (Q1167, per test of the " // &
           "exchange loop: sweep = " // &
           "flow outer iterations so far this day; conv = MF6's converged flag of the last one; mean = 1 if the last push " // &
           "was a mean; dmax_m3 dmax_gis = the largest change of a channel's inflow between the newest trial and the last " // &
           "push, and its channel; nout = driven channels outside the tolerance; kind = the trial tested: 0 under the " // &
-          "share rule, 1 applying the volume, 2 the confirming trial that applies the volume after a share trial passed)"
+          "share rule, 1 applying the volume, 2 the confirming trial that applies the volume after a share trial passed" // &
+          trim(k3txt) // ")"
         flush (sd_sw_iu)
         if (sd_trace_from > 0) then
           open (newunit=sd_tr_iu, file="mf6_sameday_trace.out", status="replace", action="write")
@@ -2756,6 +2809,23 @@
             "bf, bf_prev = SFR's exchange under which the newest trial and the one before ran; gain, loss, share = " // &
             "SFR's gains and losses in its reaches in the newest flow iteration and the share of its water passed on)"
           flush (sd_tr_iu)
+        end if
+        if (sd_cycle > 0.0_c_double) then
+          !! MF6 coupling step 5: the key's own line, and one row for each day closed by cycle
+          write (cmsg,'(a,es12.5,a,i0,a)') " MF6 COUPLER: same-day cycle ", sd_cycle, &
+            " m3: a day whose trials go back and forth between two states for ", sd_cyc_need, &
+            " tests in a row (under the mean rule, MODFLOW 6 flagged converged, the trials of one kind), by no more " // &
+            "than this at any channel, closes by cycle (rows: mf6_sameday_cycle.out)"
+          write (*,'(a)') trim(cmsg)
+          open (newunit=sd_cyc_iu, file="mf6_sameday_cycle.out", status="replace", action="write")
+          write (sd_cyc_iu,'(a)') trim(adjustl(cmsg))
+          write (sd_cyc_iu,'(a)') "day sweeps run g_m3 g_gis nout dmax_m3 dmax_gis inflow_g_m3   (MF6 coupling step 5, " // &
+            "per day closed by cycle: sweeps = flow outer iterations of the day; run = tests in a row that were back " // &
+            "and forth; g = the largest per-channel distance between the newest trial and the trial of the test " // &
+            "before, and its channel; nout = driven channels outside the loop's tolerance at the close; dmax = the " // &
+            "largest distance of the committed trial from the inflows MODFLOW 6 last used, and its channel; inflow_g " // &
+            "= the inflow MODFLOW 6 last used at g's channel)"
+          flush (sd_cyc_iu)
         end if
         if (sd_hold /= 0) then
           !! TWO-WAY-SD-NONCONV: one row for each flow iteration the test calls broken, or that the loop held
@@ -2854,9 +2924,9 @@
       integer :: istat, ios, k, nit, cv, gmax, meanpush, kind
       integer(c_int) :: one, conv
       real(c_double) :: tnow, tprev, tday, dt0, dmax
-      logical :: within, pushed, held, found
+      logical :: within, pushed, held, found, cyc_close
       integer :: it0
-      character(len=300) :: msg
+      character(len=500) :: msg
 
       mf6_daycount = mf6_daycount + 1          !! the day is counted here; mf6_coupler_step only closes it
       sd_day_open = .false.
@@ -2881,6 +2951,10 @@
         conv = 0_c_int; pushed = .false.; dmax = 0.0_c_double; gmax = -1; meanpush = 0
         sd_d_plain = .not. sd_prop; sd_d_nconf = 0
         held = .false.
+        cyc_close = .false.
+        if (sd_cycle > 0.0_c_double) then
+          sd_cyc_n = 0; sd_cyc_run = 0
+        end if
         do
           !! TWO-WAY-SD-NONCONV: after a held iteration there is no new exchange, so no trial and no test: the loop goes
           !! straight to the cap check and the next solve. Without the hold key held is never true
@@ -2893,6 +2967,8 @@
             if (pushed) then
               call inflow_change (sd_hin_new, sd_hin_push, dmax, gmax, within)
               call sweep_record (int(conv), meanpush, kind, dmax, gmax)
+              !! step 5: the cycle question, on the first trial of this test. It decides nothing if the test passes
+              if (sd_cycle > 0.0_c_double) call cycle_step (kind, int(conv), meanpush, cyc_close)
               if (conv == 1_c_int .and. within) then
                 if (kind == 1) exit             !! a trial that applied the volume: the committed pass replays it
                 !! a share trial passed: the trial that applies the volume under the same exchange decides. It is the
@@ -2913,6 +2989,17 @@
                   call inflow_change (sd_hin_new, sd_hin_push, dmax, gmax, within)
                 end if
               end if
+              if (cyc_close) then
+                !! step 5: the day closes by cycle. As at an ordinary close the day's last trial applies the volume
+                !! under the exchange in hand: a volume trial is that trial already, a share trial is followed by one
+                if (kind /= 1) then
+                  call run_trial (mf6_daycount)
+                  call inflow_change (sd_hin_new, sd_hin_push, dmax, gmax, within)
+                  call sweep_record (int(conv), meanpush, 3, dmax, gmax)
+                end if
+                call cycle_row (dmax, gmax)
+                exit
+              end if
             end if
           end if
           if (sd_d_sweeps >= sd_cap) then
@@ -2924,6 +3011,11 @@
               sd_d_nout, ")"
             if (sd_hold /= 0) write (msg(len_trim(msg)+1:),'(a,i0,a,l1)') "; held sweeps of the day ", sd_d_held, &
               ", held at the stop ", held
+            if (sd_cycle > 0.0_c_double) then
+              if (sd_cyc_run >= sd_cyc_need) write (msg(len_trim(msg)+1:),'(a,es12.5,a,i0,a,es12.5,a,i0,a)') &
+                "; a two-state cycle of ", sd_cyc_g, " m3 at the channel with gis ", sd_cyc_gg, ", over the cycle bar ", &
+                sd_cycle, " m3, for ", sd_cyc_run, " tests in a row"
+            end if
             call sd_write_row                   !! after the message: the row's writer clears the day's counts
             call coupler_fatal(trim(msg))
           end if
@@ -3104,6 +3196,84 @@
         end if
       end do
       end subroutine inflow_change
+
+      !! ================================================================
+      subroutine trial_distance (a, b, dmax, gmax, nout)
+      !! MF6 coupling step 5: inflow_change's measure between two trials, with no side effect: per driven channel the sum
+      !! over its sources of |a - b| against sd_tol_rel times the channel's inflow in b plus sd_tol_abs. dmax and gmax:
+      !! the largest such sum and its channel; nout: the channels outside (a NaN is outside).
+      implicit none
+      real(c_double), intent(in) :: a(:), b(:)
+      real(c_double), intent(out) :: dmax
+      integer, intent(out) :: gmax, nout
+      integer :: k, g, j
+      real(c_double) :: d, s
+      dmax = 0.0_c_double; gmax = -1; nout = 0
+      do k = 1, n_order
+        g = drv_order(k)
+        d = 0.0_c_double; s = 0.0_c_double
+        do j = drv_inptr(g), drv_inptr(g + 1) - 1
+          d = d + abs(a(j) - b(j)); s = s + abs(b(j))
+        end do
+        if (.not. (d <= sd_tol_rel * s + sd_tol_abs)) nout = nout + 1
+        if (d > dmax .or. gmax < 0) then
+          dmax = d; gmax = g
+        end if
+      end do
+      end subroutine trial_distance
+
+      !! ================================================================
+      subroutine cycle_step (kind, cv, meanpush, hit)
+      !! MF6 coupling step 5: the cycle question of one test (see sd_cycle). sd_hin_new is the test's first trial, of
+      !! kind `kind`; cv is MODFLOW 6's converged flag of the iteration before it and meanpush is 1 if the push before
+      !! it was a mean. hit: the run has reached sd_cyc_need and G is at or under the key's value.
+      implicit none
+      integer, intent(in) :: kind, cv, meanpush
+      logical, intent(out) :: hit
+      real(c_double) :: d1, d2
+      integer :: g1, g2, n1, n2
+      logical :: ok
+      hit = .false.; ok = .false.
+      if (sd_cyc_n >= 2 .and. meanpush == 1 .and. cv == 1 .and. kind == sd_cyc_k1 .and. kind == sd_cyc_k2) then
+        call trial_distance (sd_hin_new, sd_cyc_t2, d2, g2, n2)       !! back
+        call trial_distance (sd_hin_new, sd_cyc_t1, d1, g1, n1)       !! forth
+        ok = (n2 == 0 .and. n1 > 0)
+      end if
+      if (ok) then
+        sd_cyc_run = sd_cyc_run + 1
+        sd_cyc_g = d1; sd_cyc_gg = g1
+        hit = (sd_cyc_run >= sd_cyc_need .and. sd_cyc_g <= sd_cycle)
+      else
+        sd_cyc_run = 0
+      end if
+      sd_cyc_t2(:) = sd_cyc_t1(:); sd_cyc_k2 = sd_cyc_k1
+      sd_cyc_t1(:) = sd_hin_new(:); sd_cyc_k1 = kind
+      sd_cyc_n = min(sd_cyc_n + 1, 2)
+      end subroutine cycle_step
+
+      !! ================================================================
+      subroutine cycle_row (dmax, gmax)
+      !! MF6 coupling step 5: the row of a day closed by cycle, and the run's totals. dmax and gmax: the committed
+      !! trial's largest distance from the inflows MODFLOW 6 last used, and its channel.
+      implicit none
+      real(c_double), intent(in) :: dmax
+      integer, intent(in) :: gmax
+      real(c_double) :: s
+      integer :: j
+      s = 0.0_c_double
+      if (sd_cyc_gg >= 0) then
+        do j = drv_inptr(sd_cyc_gg), drv_inptr(sd_cyc_gg + 1) - 1
+          s = s + sd_hin_push(j)
+        end do
+      end if
+      sd_cyc_days = sd_cyc_days + 1
+      sd_cyc_gmax = max(sd_cyc_gmax, sd_cyc_g)
+      if (sd_cyc_iu /= 0) then
+        write (sd_cyc_iu,'(i0,2(1x,i0),1x,es16.8,2(1x,i0),1x,es16.8,1x,i0,1x,es16.8)') mf6_daycount, sd_d_sweeps, &
+          sd_cyc_run, sd_cyc_g, sd_cyc_gg, sd_d_nout, dmax, gmax, s
+        flush (sd_cyc_iu)
+      end if
+      end subroutine cycle_row
 
       !! ================================================================
       subroutine pull_exchange

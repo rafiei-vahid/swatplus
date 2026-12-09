@@ -837,12 +837,16 @@
       !! ================================================================
       subroutine mf6_drain_setup
       !! Drain return route: read mf6_drain.map, bind DRN_0's flow, cells and counts, find each receiver's SWAT+ object,
-      !! open the prints. Every refusal (S1 to S8 of the registration) is a named stop here, before the first coupled day.
+      !! open the prints. Every refusal (S1 to S10 of the registration) is a named stop here, before the first coupled day.
       !! The ON line is printed only after all of them passed, so a run that says ON has a bound route.
       use hydrograph_module, only : ob, sp_ob
+      use reservoir_data_module, only : res_hyd
+      use sd_channel_module, only : sd_ch
+      use time_module, only : time
       use iso_fortran_env, only : int64
       implicit none
       integer :: iu, ios, e, n, cell, kind, gis, i, r, nc, nw, maxbound, imover, nodes, nodesuser, mg1, mg2, est, more
+      integer :: jres
       integer, allocatable :: nob(:)
       logical :: have_map, have_pkg, found, eof
       character(len=320) :: onl, pll
@@ -1019,7 +1023,7 @@
       do i = 1, sp_ob%objs
         r = 0
         if (ob(i)%gis_id < 0) cycle
-        if (ob(i)%typ == "chandeg" .or. ob(i)%typ == "cha") then
+        if (ob(i)%typ == "chandeg") then      !! a "cha" object is never run by command_object, so it cannot receive
           if (ob(i)%gis_id <= mg1) r = drn_ch_recv(int(ob(i)%gis_id))
         else if (ob(i)%typ == "res") then
           if (ob(i)%gis_id <= mg2) r = drn_wb_recv(int(ob(i)%gis_id))
@@ -1038,6 +1042,38 @@
         call coupler_fatal(trim(msg))
       end do
       deallocate (nob)
+
+      !! S9 and S10: a receiver that SWAT+ would not serve. The call of its routine is what gives the water, so each
+      !! case below would hold the water back for good, or lose it after counting it. Refused by name.
+      !!   S10 a channel of no length: command_object runs sd_channel_control3 only where chl > 1.e-3
+      !!   S10 a reservoir no object routes to: command_object runs res_control only where rcv_tot > 0
+      !!   S9  a reservoir not built on the run's first day: res_control's not-yet-built branch passes hin on, not ht1.
+      !!       The condition is res_control's own; the clock holds the run's first day here (time_control).
+      do i = 1, sp_ob%objs
+        if (ob(i)%gis_id < 1) cycle
+        if (ob(i)%typ == "chandeg") then
+          if (ob(i)%gis_id > mg1) cycle
+          if (drn_ch_recv(int(ob(i)%gis_id)) == 0) cycle
+          if (sd_ch(ob(i)%num)%chl > 1.e-3) cycle
+          write (msg,'(a,i0,a)') "mf6_drain.map: the channel with gis ", ob(i)%gis_id, &
+            " is a receiver and has no length: SWAT+ does not route it, so it would never be given its water"
+          call coupler_fatal(trim(msg))
+        else if (ob(i)%typ == "res") then
+          if (ob(i)%gis_id > mg2) cycle
+          if (drn_wb_recv(int(ob(i)%gis_id)) == 0) cycle
+          if (ob(i)%rcv_tot == 0) then
+            write (msg,'(a,i0,a)') "mf6_drain.map: the water body with gis ", ob(i)%gis_id, &
+              " is a receiver and no object routes to it: SWAT+ does not run it, so it would never be given its water"
+            call coupler_fatal(trim(msg))
+          end if
+          jres = ob(i)%num
+          if (time%yrc > res_hyd(jres)%iyres .or. (time%mo >= res_hyd(jres)%mores .and. time%yrc == res_hyd(jres)%iyres)) cycle
+          write (msg,'(a,i0,a,i0,a,i0,a)') "mf6_drain.map: the water body with gis ", ob(i)%gis_id, &
+            " is a receiver and is not built on the run's first day (yr_op ", res_hyd(jres)%iyres, ", mon_op ", &
+            res_hyd(jres)%mores, ")"
+          call coupler_fatal(trim(msg))
+        end if
+      end do
 
       !! --- the two switches of the test, each named in a line of its own below ---
       call get_environment_variable("SWATGENX_MF6_DRAIN_RECV_DAY", env, status=est)

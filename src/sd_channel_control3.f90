@@ -23,7 +23,7 @@
       use pfas_cha_module, only : pfas_src_load, pfdiag_src
       use mf6_coupler, only : mf6_baseflow_active, mf6_channel_exchange, mf6_sameday_exchange, &
                               mf6_pfas_disch_active, mf6_channel_pfas, mf6_pfas_compound, &
-                              mf6_note_unmet
+                              mf6_note_unmet, mf6_drain_active, mf6_drain_channel
 
       implicit none
 
@@ -49,6 +49,7 @@
       real :: gw_cs_in !kg            |constituent loading to channel from aquifer
       real :: seep_mass !kg            |salt mass in seepage water
       integer :: ipf                 !none          |PFAS compound counter
+      real :: drn_inflo              !m3            |MF6 drain water given to this channel today
       real :: salt_conc(8) = 0.       !kg            |salt concentration in channel water
       real :: cs_conc(8) = 0.         !kg            |constituent concentration in channel water
 !! initialized locals => implicit SAVE => shared across threads (see res_hydro.f90)
@@ -192,6 +193,19 @@
             hcs1%cs(ics) = hcs1%cs(ics) + gw_cs_in !kg
           end do
           aq_ch(iaq)%ch(iaq_ch)%flo_fr = 0.
+        end if
+      end if
+
+      !! MF6 drain return route: the water MODFLOW 6's surface drains took from the aquifer on the coupled day before,
+      !! over the cells mf6_drain.map gives to this channel. It is added AFTER the stream exchange and its floor, so both
+      !! act on the numbers they act on without the route, and aqu_in stays the stream exchange alone. Flow only. The
+      !! call counts the water as given (mf6_coupler: mf6_drain_channel). Spread evenly over the day's steps, as a
+      !! same-day gain into an empty channel is above.
+      if (mf6_drain_active()) then
+        drn_inflo = real(mf6_drain_channel(int(ob(icmd)%gis_id)))   !m3 of the day
+        if (drn_inflo > 0.) then
+          ob(icmd)%tsin(:) = ob(icmd)%tsin(:) + drn_inflo / real(size(ob(icmd)%tsin))
+          ht1%flo = ht1%flo + drn_inflo
         end if
       end if
       

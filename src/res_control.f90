@@ -10,6 +10,7 @@
       use water_body_module
       use constituent_mass_module  !! added nbs
       use pfas_module, only : npfas
+      use mf6_coupler, only : mf6_drain_active, mf6_drain_waterbody
       
       implicit none
 
@@ -41,6 +42,10 @@
       integer :: irrig_track_b !none       |Tracker to update daily irrigation demand
 
       ht1 = ob(icmd)%hin    !! set incoming flow
+      !! MF6 drain return route: the water MODFLOW 6's surface drains took from the aquifer on the coupled day before,
+      !! over the lake cells mf6_drain.map gives to this water body, joins its incoming water before release and losses.
+      !! Flow only. The call counts the water as given (mf6_coupler: mf6_drain_waterbody).
+      if (mf6_drain_active()) ht1%flo = ht1%flo + real(mf6_drain_waterbody(int(ob(icmd)%gis_id)))
       ht2 = resz            !! zero outgoing flow, sediment and nutrients
       hcs2 = hin_csz        !! zero outgoing constituents
 

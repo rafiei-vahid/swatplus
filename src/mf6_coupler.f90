@@ -39,6 +39,7 @@
       public :: mf6_drive_capture
       public :: mf6_sameday_two_phase, mf6_sameday_phase2, mf6_sameday_between
       public :: mf6_channel_exchange, mf6_sameday_exchange
+      public :: mf6_drain_active, mf6_drain_channel, mf6_drain_waterbody
 
       logical :: mf6_active = .false.    !! set .true. once MF6 is initialized
       character(len=256) :: mf6_ws = "." !! MF6 workspace (relative to TxtInOut)
@@ -318,6 +319,38 @@
       character(len=256) :: igwf_addr = "MODFLOW_SFR/SFR_0/IGWFNODE"
       real(c_double) :: pfas_disch_cum = 0.0_c_double   !! cumulative kg discharged
 
+      !! ---- drain return route (MF6-DRAIN-WATER-RETURNS-TO-SWAT) ----------------------------------------------------
+      !! The water MF6's DRN package drn_0 takes from the aquifer is given to the SWAT+ channel or water body that
+      !! mf6_drain.map names for each drain row, one day later. The switch is the map file's presence. Registration:
+      !! SWATGenX repo documents/ops/mf6-drain-return-route-2026-12-09/README.md (sections 2 and 3, Amendments 1, 3, 4).
+      !! Every counter is double precision; a year's and the run's sums are accumulated in quad, so each printed sum is
+      !! the sum of the printed parts to the last digit of a double. SWAT+'s own inflow record is single precision: the
+      !! receiving routine is handed the double and counted for the double, and adds it rounded to its own kind.
+      integer, parameter :: drn_qp = selected_real_kind(30)
+      logical :: drn_ready = .false.
+      logical :: drn_nogive = .false.     !! planted fault (row PLANT, SWATGENX_MF6_DRAIN_PLANT=drain_nogive): nothing is given
+      logical :: drn_rday = .false.       !! SWATGENX_MF6_DRAIN_RECV_DAY=1: mf6_drain_recv_day.out is written
+      integer :: drn_n = 0                !! map rows = rows of the DRN package
+      integer :: drn_ncell = 0, drn_ncol = 0, drn_nrc = 0, drn_nrw = 0   !! the header's other four numbers
+      integer :: drn_nrecv = 0, drn_nch = 0, drn_nwb = 0                 !! receivers; of them channels, water bodies
+      integer, allocatable :: drn_cell(:), drn_kind(:), drn_gis(:), drn_recv(:)   !! per map row (drn_recv: its receiver)
+      integer, allocatable :: drn_rkind(:), drn_rgis(:)                  !! per receiver, in the order the map first names it
+      integer, allocatable :: drn_ch_recv(:), drn_wb_recv(:)             !! gis -> receiver, 0 = none (0:largest gis of the kind)
+      real(c_double), pointer :: drn_sim(:) => null()                    !! BMI ptr DRN_0 SIMVALS (m3/day; negative = leaves)
+      integer(c_int), pointer :: drn_nodelist(:) => null()               !! BMI ptr DRN_0 NODELIST (reduced node, from 1)
+      integer(c_int), pointer :: drn_nodeuser(:) => null()               !! BMI ptr DIS NODEUSER (bound only on a reduced grid)
+      integer(c_int), pointer :: drn_nbound => null()                    !! BMI ptr DRN_0 NBOUND
+      real(c_double), allocatable :: drn_row_day(:)                      !! a row's pull of the coupled day (m3)
+      real(drn_qp), allocatable :: drn_row_yr(:)                         !! ... of the calendar year
+      integer, allocatable :: drn_row_flow(:)                            !! days of the year the row flowed
+      real(c_double), allocatable :: drn_r_pull(:)                       !! a receiver's pull of the coupled day
+      real(c_double), allocatable :: drn_r_give(:)                       !! its pull of the day before: what it is given today
+      real(c_double), allocatable :: drn_r_given(:)                      !! what its own routine took today (its own element)
+      real(drn_qp), allocatable :: drn_r_pull_yr(:), drn_r_given_yr(:)
+      real(drn_qp) :: drn_cum_pull = 0.0_drn_qp, drn_cum_gch = 0.0_drn_qp, drn_cum_gwb = 0.0_drn_qp
+      integer :: drn_year = -1                                           !! the calendar year the yearly sums are of
+      integer :: drn_iu_day = 0, drn_iu_cells = 0, drn_iu_recv = 0, drn_iu_rday = 0
+
       contains
 
       !! ================================================================
@@ -414,6 +447,8 @@
       call mf6_drive_setup
       !! --- Q1167: same-day mode: its named refusals, the solve-level entry points, the set D, mf6_sameday.out ---
       call sameday_setup
+      !! --- drain return route: DRN_0's water -> a SWAT+ channel or water body (mf6_drain.map), or its OFF line ---
+      call mf6_drain_setup
       !! --- Q1144: the per-day MF6 clock record ---
       open (newunit=clk_iu, file="mf6_clock.out", status="replace", action="write")
       write (clk_iu,'(a)') "day t_before t_after nsub   (Q1144: MF6 time at the start and end of each coupled day; MF6 time steps it took)"
@@ -619,6 +654,7 @@
             "MF6 clock overshot the SWAT+ day end (an MF6 time step is longer than the coupling step)")
           if (sd_on .and. tnow < tday - 1.0e-6_c_double) call clock_stop(tprev, tnow, tday, nsub, &
             "same-day stepping: MF6 took a time step shorter than the coupled day (NSTP above 1 and ATS are refused)")
+          if (drn_ready) call pull_drain(tnow - tsub)   !! drain return: this step's drain flow, by the step's length in days
           if (nsub == 1 .and. tnow >= tday - 1.0e-6_c_double) then
             !! the whole day in ONE MF6 step: the pulls are today's, unchanged
             if (bf_ready) call pull_baseflow      !! aggregate MF6 SFR baseflow -> channels
@@ -652,6 +688,7 @@
       call fpe_restore(halt_save)
       istat = chdir(trim(cwd0))
 
+      if (drn_ready) call drain_close_day     !! drain return: the day's row; today's pull is given tomorrow
       call year_line(tnow)
       end subroutine mf6_coupler_step
 
@@ -671,6 +708,9 @@
           "   cum PFAS loaded to aquifer = ", pfas_src_cum, " (ug)"
         if (pdis_ready) write (*,'(a,es11.3,a)') &
           "   cum PFAS discharged to streams = ", pfas_disch_cum, " (kg)"
+        if (drn_ready) write (*,'(a,es16.8,a,es16.8,a,es16.8,a,es16.8,a)') &
+          "   cum drain return: pulled ", real(drn_cum_pull, c_double), "  given to channels ", real(drn_cum_gch, c_double), &
+          "  to water bodies ", real(drn_cum_gwb, c_double), "  pending ", sum(drn_r_give), " (m3)"
       end if
       end subroutine year_line
 
@@ -793,6 +833,410 @@
         end if
       end do
       end subroutine pull_pfas_discharge_part
+
+      !! ================================================================
+      subroutine mf6_drain_setup
+      !! Drain return route: read mf6_drain.map, bind DRN_0's flow, cells and counts, find each receiver's SWAT+ object,
+      !! open the prints. Every refusal (S1 to S8 of the registration) is a named stop here, before the first coupled day.
+      !! The ON line is printed only after all of them passed, so a run that says ON has a bound route.
+      use hydrograph_module, only : ob, sp_ob
+      use iso_fortran_env, only : int64
+      implicit none
+      integer :: iu, ios, e, n, cell, kind, gis, i, r, nc, nw, maxbound, imover, nodes, nodesuser, mg1, mg2, est, more
+      integer, allocatable :: nob(:)
+      logical :: have_map, have_pkg, found, eof
+      character(len=64) :: hx
+      character(len=32) :: env
+      character(len=400) :: msg
+      character(len=200) :: line
+      integer(int64) :: nb
+      type(c_ptr) :: cp
+
+      inquire (file="mf6_drain.map", exist=have_map)
+      if (.not. have_map) then
+        write (*,'(a)') " MF6 COUPLER: drain return OFF (no mf6_drain.map)"
+        return
+      end if
+      call file_sha256("mf6_drain.map", hx, nb)
+      if (len_trim(hx) == 0) call coupler_fatal("mf6_drain.map is present but cannot be read")
+
+      !! --- S1: the header against the rows ---
+      !! each line is read whole and then parsed, so a short line cannot borrow numbers from the next; blank lines are skipped
+      open (newunit=iu, file="mf6_drain.map", status="old", action="read")
+      call drain_map_line(iu, line, eof)
+      ios = 1
+      if (.not. eof) read (line,*,iostat=ios) drn_n, drn_ncell, drn_ncol, drn_nrc, drn_nrw
+      if (ios == 0) then
+        read (line,*,iostat=ios) drn_n, drn_ncell, drn_ncol, drn_nrc, drn_nrw, more
+        ios = merge(1, 0, ios == 0)             !! a sixth number on the header line
+      end if
+      if (ios /= 0) call coupler_fatal("mf6_drain.map: the header is not five whole numbers " // &
+        "(rows, cells of a layer, columns, rows to channels, rows to water bodies)")
+      if (drn_n < 0 .or. drn_nrc < 0 .or. drn_nrw < 0 .or. drn_ncell <= 0 .or. drn_ncol <= 0) call coupler_fatal( &
+        "mf6_drain.map: a count of the header is below 0, or its cells or columns are not above 0")
+      if (mod(drn_ncell, drn_ncol) /= 0) then
+        write (msg,'(a,i0,a,i0)') "mf6_drain.map: the header's cells of a layer, ", drn_ncell, &
+          ", are not a multiple of its columns, ", drn_ncol
+        call coupler_fatal(trim(msg))
+      end if
+      if (drn_nrc + drn_nrw /= drn_n) then
+        write (msg,'(a,i0,a,i0,a,i0)') "mf6_drain.map: the header's rows to channels, ", drn_nrc, &
+          ", and to water bodies, ", drn_nrw, ", do not add to its rows, ", drn_n
+        call coupler_fatal(trim(msg))
+      end if
+      allocate (drn_cell(drn_n), drn_kind(drn_n), drn_gis(drn_n), drn_recv(drn_n))
+      nc = 0; nw = 0; mg1 = 0; mg2 = 0
+      do e = 1, drn_n
+        call drain_map_line(iu, line, eof)
+        if (eof) then
+          write (msg,'(a,i0,a,i0,a)') "mf6_drain.map: the header says ", drn_n, " rows and the file holds ", e - 1, " rows"
+          call coupler_fatal(trim(msg))
+        end if
+        read (line,*,iostat=ios) n, cell, kind, gis
+        if (ios == 0) then
+          read (line,*,iostat=ios) n, cell, kind, gis, more
+          ios = merge(1, 0, ios == 0)           !! a fifth number on the row's line
+        end if
+        if (ios /= 0) then
+          write (msg,'(a,i0,a)') "mf6_drain.map: row ", e - 1, " is not four whole numbers (n, cell, kind, gis)"
+          call coupler_fatal(trim(msg))
+        end if
+        if (n /= e - 1) then
+          write (msg,'(a,i0,a,i0,a)') "mf6_drain.map: row ", e - 1, " carries the number ", n, &
+            " (the rows are numbered from 0 in the order of the drain package)"
+          call coupler_fatal(trim(msg))
+        end if
+        if (kind /= 1 .and. kind /= 2) then
+          write (msg,'(a,i0,a,i0,a)') "mf6_drain.map: row ", e - 1, " has the kind ", kind, " (1 = channel, 2 = water body)"
+          call coupler_fatal(trim(msg))
+        end if
+        if (cell < 0 .or. cell >= drn_ncell) then
+          write (msg,'(a,i0,a,i0,a,i0)') "mf6_drain.map: row ", e - 1, " has the cell ", cell, &
+            ", outside 0 to the header's cells of a layer less one, ", drn_ncell - 1
+          call coupler_fatal(trim(msg))
+        end if
+        if (gis < 1) then
+          write (msg,'(a,i0,a,i0)') "mf6_drain.map: row ", e - 1, " has a receiver gis below 1: ", gis
+          call coupler_fatal(trim(msg))
+        end if
+        drn_cell(e) = cell; drn_kind(e) = kind; drn_gis(e) = gis
+        if (kind == 1) then
+          nc = nc + 1; mg1 = max(mg1, gis)
+        else
+          nw = nw + 1; mg2 = max(mg2, gis)
+        end if
+      end do
+      call drain_map_line(iu, line, eof)
+      close (iu)
+      if (.not. eof) then
+        write (msg,'(a,i0,a)') "mf6_drain.map: the header says ", drn_n, " rows and the file holds more"
+        call coupler_fatal(trim(msg))
+      end if
+      if (nc /= drn_nrc .or. nw /= drn_nrw) then
+        write (msg,'(a,i0,a,i0,a,i0,a,i0)') "mf6_drain.map: its rows go ", nc, " to channels and ", nw, &
+          " to water bodies; the header says ", drn_nrc, " and ", drn_nrw
+        call coupler_fatal(trim(msg))
+      end if
+
+      !! --- S2, S3: the map against the deck's drain package ---
+      cp = c_null_ptr
+      ios = p_get_value_ptr_double("MODFLOW_SFR/DRN_0/SIMVALS"//c_null_char, cp)
+      have_pkg = (ios == 0 .and. c_associated(cp))
+      if (drn_n == 0) then
+        if (have_pkg) call coupler_fatal("mf6_drain.map has 0 rows and the deck has the drain package drn_0: " // &
+          "the deck drains and the map returns nothing")
+        write (*,'(a)') " MF6 COUPLER: drain return OFF (map of 0 rows; the deck has no drn_0)"
+        return
+      end if
+      if (.not. have_pkg) then
+        write (msg,'(a,i0,a)') "mf6_drain.map has ", drn_n, &
+          " rows and MODFLOW 6 gives no MODFLOW_SFR/DRN_0/SIMVALS (the deck has no DRN6 package named drn_0)"
+        call coupler_fatal(trim(msg))
+      end if
+      !! --- S4 (setup half), S7 ---
+      maxbound = mf6_int_scalar("MODFLOW_SFR/DRN_0/MAXBOUND", found)
+      if (.not. found) call coupler_fatal("drain return: MODFLOW 6 gives no MODFLOW_SFR/DRN_0/MAXBOUND")
+      if (maxbound /= drn_n) then
+        write (msg,'(a,i0,a,i0)') "mf6_drain.map has ", drn_n, " rows and the drain package's MAXBOUND is ", maxbound
+        call coupler_fatal(trim(msg))
+      end if
+      imover = mf6_int_scalar("MODFLOW_SFR/DRN_0/IMOVER", found)
+      if (.not. found) call coupler_fatal("drain return: MODFLOW 6 gives no MODFLOW_SFR/DRN_0/IMOVER")
+      if (imover /= 0) then
+        write (msg,'(a,i0,a)') "drain return: the drain package drn_0 has the mover on (IMOVER ", imover, &
+          "): its water already has a receiver inside MODFLOW 6"
+        call coupler_fatal(trim(msg))
+      end if
+      call c_f_pointer(cp, drn_sim, [drn_n])
+      cp = c_null_ptr
+      ios = p_get_value_ptr_int("MODFLOW_SFR/DRN_0/NODELIST"//c_null_char, cp)
+      if (ios /= 0 .or. .not. c_associated(cp)) call coupler_fatal("drain return: MODFLOW 6 gives no MODFLOW_SFR/DRN_0/NODELIST")
+      call c_f_pointer(cp, drn_nodelist, [drn_n])
+      cp = c_null_ptr
+      ios = p_get_value_ptr_int("MODFLOW_SFR/DRN_0/NBOUND"//c_null_char, cp)
+      if (ios /= 0 .or. .not. c_associated(cp)) call coupler_fatal("drain return: MODFLOW 6 gives no MODFLOW_SFR/DRN_0/NBOUND")
+      call c_f_pointer(cp, drn_nbound)
+      nodes = mf6_int_scalar("MODFLOW_SFR/DIS/NODES", found)
+      if (.not. found) call coupler_fatal("drain return: MODFLOW 6 gives no MODFLOW_SFR/DIS/NODES")
+      nodesuser = mf6_int_scalar("MODFLOW_SFR/DIS/NODESUSER", found)
+      if (.not. found) call coupler_fatal("drain return: MODFLOW 6 gives no MODFLOW_SFR/DIS/NODESUSER")
+      if (nodes < nodesuser) then
+        cp = c_null_ptr
+        ios = p_get_value_ptr_int("MODFLOW_SFR/DIS/NODEUSER"//c_null_char, cp)
+        if (ios /= 0 .or. .not. c_associated(cp)) call coupler_fatal( &
+          "drain return: the grid is reduced and MODFLOW 6 gives no MODFLOW_SFR/DIS/NODEUSER")
+        call c_f_pointer(cp, drn_nodeuser, [nodes])
+      end if
+      !! --- S8: one MODFLOW 6 step a SWAT+ day (a longer flow cadence would give several days' water on one day) ---
+      if (gwf_cadence /= 1) then
+        write (msg,'(a,i0,a)') "drain return: the flow cadence of mf6.con is ", gwf_cadence, &
+          " days; the route gives each day's pull on the next day and is written for a cadence of 1"
+        call coupler_fatal(trim(msg))
+      end if
+
+      !! --- the receivers, in the order the map first names them; S6: each is exactly one object of this run ---
+      allocate (drn_ch_recv(0:mg1), drn_wb_recv(0:mg2)); drn_ch_recv = 0; drn_wb_recv = 0
+      drn_nrecv = 0; drn_nch = 0; drn_nwb = 0
+      do e = 1, drn_n
+        if (drn_kind(e) == 1) then
+          if (drn_ch_recv(drn_gis(e)) == 0) then
+            drn_nrecv = drn_nrecv + 1; drn_nch = drn_nch + 1; drn_ch_recv(drn_gis(e)) = drn_nrecv
+          end if
+          drn_recv(e) = drn_ch_recv(drn_gis(e))
+        else
+          if (drn_wb_recv(drn_gis(e)) == 0) then
+            drn_nrecv = drn_nrecv + 1; drn_nwb = drn_nwb + 1; drn_wb_recv(drn_gis(e)) = drn_nrecv
+          end if
+          drn_recv(e) = drn_wb_recv(drn_gis(e))
+        end if
+      end do
+      allocate (drn_rkind(drn_nrecv), drn_rgis(drn_nrecv))
+      do e = 1, drn_n
+        drn_rkind(drn_recv(e)) = drn_kind(e); drn_rgis(drn_recv(e)) = drn_gis(e)
+      end do
+      allocate (nob(drn_nrecv)); nob = 0
+      do i = 1, sp_ob%objs
+        r = 0
+        if (ob(i)%gis_id < 0) cycle
+        if (ob(i)%typ == "chandeg" .or. ob(i)%typ == "cha") then
+          if (ob(i)%gis_id <= mg1) r = drn_ch_recv(int(ob(i)%gis_id))
+        else if (ob(i)%typ == "res") then
+          if (ob(i)%gis_id <= mg2) r = drn_wb_recv(int(ob(i)%gis_id))
+        end if
+        if (r > 0) nob(r) = nob(r) + 1
+      end do
+      do r = 1, drn_nrecv
+        if (nob(r) == 1) cycle
+        if (drn_rkind(r) == 1) then
+          write (msg,'(a,i0,a,i0,a)') "mf6_drain.map: ", nob(r), " channel objects of this run carry the gis ", drn_rgis(r), &
+            " of a kind 1 receiver (exactly one must)"
+        else
+          write (msg,'(a,i0,a,i0,a)') "mf6_drain.map: ", nob(r), " reservoir objects of this run carry the gis ", drn_rgis(r), &
+            " of a kind 2 receiver (exactly one must)"
+        end if
+        call coupler_fatal(trim(msg))
+      end do
+      deallocate (nob)
+
+      !! --- the two switches of the test, each named in a line of its own below ---
+      call get_environment_variable("SWATGENX_MF6_DRAIN_RECV_DAY", env, status=est)
+      if (est /= 1) then
+        if (est /= 0 .or. trim(env) /= "1") call coupler_fatal("SWATGENX_MF6_DRAIN_RECV_DAY is set and is not 1")
+        drn_rday = .true.
+      end if
+      call get_environment_variable("SWATGENX_MF6_DRAIN_PLANT", env, status=est)
+      if (est /= 1) then
+        if (est /= 0 .or. trim(env) /= "drain_nogive") call coupler_fatal( &
+          "SWATGENX_MF6_DRAIN_PLANT is set and names no plant of this build (drain_nogive)")
+        drn_nogive = .true.
+      end if
+
+      allocate (drn_row_day(drn_n), drn_row_yr(drn_n), drn_row_flow(drn_n))
+      drn_row_day = 0.0_c_double; drn_row_yr = 0.0_drn_qp; drn_row_flow = 0
+      allocate (drn_r_pull(drn_nrecv), drn_r_give(drn_nrecv), drn_r_given(drn_nrecv))
+      drn_r_pull = 0.0_c_double; drn_r_give = 0.0_c_double; drn_r_given = 0.0_c_double
+      allocate (drn_r_pull_yr(drn_nrecv), drn_r_given_yr(drn_nrecv))
+      drn_r_pull_yr = 0.0_drn_qp; drn_r_given_yr = 0.0_drn_qp
+      open (newunit=drn_iu_day, file="mf6_drain_day.out", status="replace", action="write")
+      write (drn_iu_day,'(a)') "day pulled_m3 to_channels_m3 to_water_bodies_m3 rows_flowing given_channels_m3 " // &
+        "given_water_bodies_m3"
+      open (newunit=drn_iu_cells, file="mf6_drain_cells.out", status="replace", action="write")
+      write (drn_iu_cells,'(a)') "year n cell kind gis m3 days_flowing"
+      open (newunit=drn_iu_recv, file="mf6_drain_recv.out", status="replace", action="write")
+      write (drn_iu_recv,'(a)') "year kind gis pulled_m3 given_m3 pending_m3"
+      if (drn_rday) then
+        open (newunit=drn_iu_rday, file="mf6_drain_recv_day.out", status="replace", action="write")
+        write (drn_iu_rday,'(a)') "day kind gis pulled_m3 given_m3"
+      end if
+      drn_ready = .true.
+      write (*,'(a,a,a,i0,a,i0,a,i0,a,i0,a,i0,a)') " MF6 COUPLER: drain return ON (mf6_drain.map sha256 ", hx, ", ", drn_n, &
+        " rows: ", drn_nrc, " to ", drn_nch, " channels, ", drn_nrw, " to ", drn_nwb, " water bodies)"
+      if (drn_rday) write (*,'(a)') " MF6 COUPLER: drain return prints every receiver every day (mf6_drain_recv_day.out)"
+      if (drn_nogive) write (*,'(a)') " MF6 COUPLER: drain return PLANT drain_nogive (the receivers are given nothing)"
+      end subroutine mf6_drain_setup
+
+      !! ================================================================
+      subroutine drain_map_line(iu, line, eof)
+      !! Drain return route: the next line of the map that is not blank; eof when there is none (or the file cannot be read)
+      implicit none
+      integer, intent(in) :: iu
+      character(len=*), intent(out) :: line
+      logical, intent(out) :: eof
+      integer :: ios
+      eof = .false.
+      do
+        read (iu,'(a)',iostat=ios) line
+        if (ios /= 0) then
+          eof = .true.; line = ""
+          return
+        end if
+        if (len_trim(line) > 0) return
+      end do
+      end subroutine drain_map_line
+
+      !! ================================================================
+      subroutine pull_drain(dt)
+      !! Drain return route: after one MODFLOW 6 time step of length dt (days), each map row's volume, -SIMVALS * dt, is
+      !! added to the row's pull of this coupled day. Checked on every row of every step, never assumed: the package still
+      !! has the map's rows (S4), each row's cell is the map's (S5), and no row gives water to the aquifer (the sign).
+      implicit none
+      real(c_double), intent(in) :: dt
+      integer :: e, node, user
+      character(len=300) :: msg
+      if (int(drn_nbound) /= drn_n) then
+        write (msg,'(a,i0,a,i0,a,i0,a)') "drain return: coupled day ", mf6_daycount, ": the drain package has ", &
+          int(drn_nbound), " rows (NBOUND) and mf6_drain.map has ", drn_n, " rows"
+        call coupler_fatal(trim(msg))
+      end if
+      do e = 1, drn_n
+        node = int(drn_nodelist(e))
+        user = node
+        if (associated(drn_nodeuser)) then
+          user = -1
+          if (node >= 1 .and. node <= size(drn_nodeuser)) user = int(drn_nodeuser(node))
+        end if
+        if (user /= drn_cell(e) + 1) then
+          write (msg,'(a,i0,a,i0,a,i0,a,i0)') "drain return: coupled day ", mf6_daycount, ": row ", e - 1, &
+            " of mf6_drain.map names the cell ", drn_cell(e), " and the drain package's row is at the user node ", user
+          call coupler_fatal(trim(msg))
+        end if
+        if (drn_sim(e) > 0.0_c_double) then
+          write (msg,'(a,i0,a,i0,a,es24.16e3,a)') "drain return: coupled day ", mf6_daycount, ": the drain of row ", e - 1, &
+            " GIVES water to the aquifer (SIMVALS ", drn_sim(e), " m3 a day): a drain cannot"
+          call coupler_fatal(trim(msg))
+        end if
+        drn_row_day(e) = drn_row_day(e) - drn_sim(e) * dt
+      end do
+      end subroutine pull_drain
+
+      !! ================================================================
+      subroutine drain_close_day
+      !! Drain return route: after command and MODFLOW 6's step of this coupled day. The rows' pull becomes each receiver's
+      !! pull; the day's row is written beside what the receivers' own routines took today (the pull of the day before);
+      !! then the pull is rotated into what is given tomorrow. A year's rows are written when the calendar year changes.
+      use time_module, only : time
+      implicit none
+      integer :: e, r, nflow
+      real(c_double) :: toc, tow, gic, giw
+      if (drn_year < 0) drn_year = time%yrc
+      if (time%yrc /= drn_year) then
+        call drain_year_print(.false.)
+        drn_year = time%yrc
+      end if
+      drn_r_pull(:) = 0.0_c_double
+      nflow = 0
+      do e = 1, drn_n
+        if (drn_row_day(e) > 0.0_c_double) then
+          nflow = nflow + 1
+          drn_row_flow(e) = drn_row_flow(e) + 1
+          drn_r_pull(drn_recv(e)) = drn_r_pull(drn_recv(e)) + drn_row_day(e)
+          drn_row_yr(e) = drn_row_yr(e) + real(drn_row_day(e), drn_qp)
+        end if
+      end do
+      toc = 0.0_c_double; tow = 0.0_c_double; gic = 0.0_c_double; giw = 0.0_c_double
+      do r = 1, drn_nrecv
+        if (drn_rkind(r) == 1) then
+          toc = toc + drn_r_pull(r); gic = gic + drn_r_given(r)
+        else
+          tow = tow + drn_r_pull(r); giw = giw + drn_r_given(r)
+        end if
+        drn_r_pull_yr(r) = drn_r_pull_yr(r) + real(drn_r_pull(r), drn_qp)
+        drn_r_given_yr(r) = drn_r_given_yr(r) + real(drn_r_given(r), drn_qp)
+        if (drn_rday) write (drn_iu_rday,'(i0,1x,i0,1x,i0,2(1x,es24.16e3))') mf6_daycount, drn_rkind(r), drn_rgis(r), &
+          drn_r_pull(r), drn_r_given(r)
+      end do
+      write (drn_iu_day,'(i0,3(1x,es24.16e3),1x,i0,2(1x,es24.16e3))') mf6_daycount, toc + tow, toc, tow, nflow, gic, giw
+      flush (drn_iu_day)
+      if (drn_rday) flush (drn_iu_rday)
+      drn_cum_pull = drn_cum_pull + real(toc, drn_qp) + real(tow, drn_qp)
+      drn_cum_gch = drn_cum_gch + real(gic, drn_qp)
+      drn_cum_gwb = drn_cum_gwb + real(giw, drn_qp)
+      drn_r_give(:) = drn_r_pull(:)        !! given on the next SWAT+ day
+      drn_r_given(:) = 0.0_c_double
+      drn_row_day(:) = 0.0_c_double
+      end subroutine drain_close_day
+
+      !! ================================================================
+      subroutine drain_year_print(last)
+      !! Drain return route: the per-cell print (every map row, zero included) and the receivers' print of the year
+      !! drn_year. last: the run ends here, and each receiver's pending column is its pull of the last coupled day.
+      implicit none
+      logical, intent(in) :: last
+      integer :: e, r
+      real(c_double) :: pend
+      do e = 1, drn_n
+        write (drn_iu_cells,'(i0,4(1x,i0),1x,es24.16e3,1x,i0)') drn_year, e - 1, drn_cell(e), drn_kind(e), drn_gis(e), &
+          real(drn_row_yr(e), c_double), drn_row_flow(e)
+      end do
+      do r = 1, drn_nrecv
+        pend = 0.0_c_double
+        if (last) pend = drn_r_give(r)
+        write (drn_iu_recv,'(i0,1x,i0,1x,i0,3(1x,es24.16e3))') drn_year, drn_rkind(r), drn_rgis(r), &
+          real(drn_r_pull_yr(r), c_double), real(drn_r_given_yr(r), c_double), pend
+      end do
+      flush (drn_iu_cells); flush (drn_iu_recv)
+      drn_row_yr(:) = 0.0_drn_qp; drn_row_flow(:) = 0
+      drn_r_pull_yr(:) = 0.0_drn_qp; drn_r_given_yr(:) = 0.0_drn_qp
+      end subroutine drain_year_print
+
+      !! ================================================================
+      logical function mf6_drain_active()
+      !! Drain return route: the receiving routines ask this before they ask for water
+      mf6_drain_active = drn_ready
+      end function mf6_drain_active
+
+      real(c_double) function mf6_drain_channel(gis)
+      !! Drain return route: what the channel with this gis id is given TODAY, m3: the pull of the coupled day before by
+      !! the drain rows mapped to it. The channel's control routine calls this at the line where it adds the water, after
+      !! the stream exchange and the floor, and that call is what counts the water as given: a receiver the run never
+      !! commands shows as pulled and not given. The count is an assignment, so a routine that runs twice in a day (a
+      !! same-day trial, then the committed pass) counts once; a trial pass counts nothing.
+      implicit none
+      integer, intent(in) :: gis
+      integer :: r
+      mf6_drain_channel = 0.0_c_double
+      if (.not. drn_ready .or. drn_nogive) return
+      if (gis < 0 .or. gis > ubound(drn_ch_recv, 1)) return
+      r = drn_ch_recv(gis)
+      if (r == 0) return
+      mf6_drain_channel = drn_r_give(r)
+      if (.not. sd_trial) drn_r_given(r) = drn_r_give(r)
+      end function mf6_drain_channel
+
+      real(c_double) function mf6_drain_waterbody(gis)
+      !! Drain return route: as mf6_drain_channel, for the reservoir object with this gis id; res_control calls it at the
+      !! line where it sets the reservoir's incoming water.
+      implicit none
+      integer, intent(in) :: gis
+      integer :: r
+      mf6_drain_waterbody = 0.0_c_double
+      if (.not. drn_ready .or. drn_nogive) return
+      if (gis < 0 .or. gis > ubound(drn_wb_recv, 1)) return
+      r = drn_wb_recv(gis)
+      if (r == 0) return
+      mf6_drain_waterbody = drn_r_give(r)
+      if (.not. sd_trial) drn_r_given(r) = drn_r_give(r)
+      end function mf6_drain_waterbody
 
       !! ================================================================
       subroutine mf6_baseflow_setup
@@ -1086,6 +1530,16 @@
         "   PFAS loaded to aquifer    = ", pfas_src_cum, " ug"
       if (pdis_ready) write (*,'(a,es12.4,a)') &
         "   PFAS discharged to stream = ", pfas_disch_cum, " kg"
+      if (drn_ready) then
+        !! drain return: the last year's rows (each receiver's pending is its pull of the last coupled day), then the run's sums
+        if (drn_year >= 0) call drain_year_print(.true.)
+        write (*,'(a,es24.16e3,a,es24.16e3,a,es24.16e3,a,es24.16e3,a)') "   drain return: pulled ", &
+          real(drn_cum_pull, c_double), " m3, given to channels ", real(drn_cum_gch, c_double), " m3, to water bodies ", &
+          real(drn_cum_gwb, c_double), " m3, pending at the end ", sum(drn_r_give), " m3"
+        close (drn_iu_day); close (drn_iu_cells); close (drn_iu_recv)
+        if (drn_iu_rday /= 0) close (drn_iu_rday)
+        drn_ready = .false.
+      end if
       mf6_active = .false.
       end subroutine mf6_coupler_finalize
 
@@ -2485,6 +2939,8 @@
         !! commit: the day's drive record is of the inflows MF6 used; the exchange is SFR's of this day
         call drive_apply (sd_hin_push, .true.)
         call pull_baseflow
+        !! drain return: pulled here, given tomorrow as in the lagged mode; the drain is not part of the same-day loop
+        if (drn_ready) call pull_drain(tnow - tprev)
         if (trim(sd_plant) == "replay_prev") bf_chan(:) = sd_bf_old(:)   !! planted (row I4): the next-to-last trial's exchange
         if (pdis_ready) call pull_pfas_discharge
         clk_days = clk_days + 1
@@ -2519,6 +2975,7 @@
         call sd_write_row
         sd_day_open = .false.
       end if
+      if (drn_ready) call drain_close_day     !! drain return: the day's row; today's pull is given tomorrow
       call year_line(sd_tnow)
       end subroutine sameday_close_day
 

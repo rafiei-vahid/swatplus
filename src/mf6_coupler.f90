@@ -158,6 +158,9 @@
       !! carries that groundwater), accumulated per receiving object (m3) so each
       !! channel writes only its own element when channels run in parallel.
       real(c_double), allocatable :: aq_withheld_ob(:)
+      !! MF6-COUPLING step 4, PRINT ONLY: each channel's own part of the SFR exchange since the start (m3, by gis), kept
+      !! beside aq_withheld_ob and written once by mf6_withheld_print (mf6_withheld_chan.out). Nothing reads them back.
+      real(c_double), allocatable :: wp_gain(:), wp_loss(:)   !! (0:max_gis)
       !! Q1130 M2: the channel floor (sd_channel_control3) discards the part of an MF6
       !! loss that the SWAT+ channel could not supply; MF6 had already moved that water
       !! into the aquifer, so without a return it is created. It is recorded per channel
@@ -832,6 +835,7 @@
       call c_f_pointer(cptr, gwf_arr, [n_sfr])
       allocate (bf_chan(0:max_gis)); bf_chan = 0.0_c_double
       allocate (aq_withheld_ob(sp_ob%objs)); aq_withheld_ob = 0.0_c_double
+      allocate (wp_gain(0:max_gis), wp_loss(0:max_gis)); wp_gain = 0.0_c_double; wp_loss = 0.0_c_double
       allocate (unmet_chan(0:max_gis)); unmet_chan = 0.0_c_double
       allocate (gwf_prev(n_sfr)); gwf_prev = 0.0_c_double
       bf_ready = .true.
@@ -888,6 +892,7 @@
           end if
         end if
       end do
+      call wp_accumulate (1.0_c_double)
       end subroutine pull_baseflow
 
       !! ================================================================
@@ -918,7 +923,98 @@
           end if
         end if
       end do
+      call wp_accumulate (w)
       end subroutine pull_baseflow_part
+
+      !! ================================================================
+      subroutine wp_accumulate(w)
+      !! MF6-COUPLING step 4, PRINT ONLY: the volumes pull_baseflow and pull_baseflow_part have just added to
+      !! bf_cum_gain and bf_cum_loss, added again by channel gis. A loop of its own, after theirs, so the statements
+      !! that feed the channels (bf_chan, gwf_prev) and the two totals are the ones that were there.
+      implicit none
+      real(c_double), intent(in) :: w
+      integer :: e, r
+      real(c_double) :: bf
+      if (.not. allocated(wp_gain)) return
+      do e = 1, n_bf
+        r = bf_reach(e)
+        if (r >= 0 .and. r < n_sfr) then
+          bf = -gwf_arr(r+1) * w
+          if (bf > 0.0_c_double) then
+            wp_gain(bf_gis(e)) = wp_gain(bf_gis(e)) + bf
+          else
+            wp_loss(bf_gis(e)) = wp_loss(bf_gis(e)) + bf
+          end if
+        end if
+      end do
+      end subroutine wp_accumulate
+
+      !! ================================================================
+      subroutine mf6_withheld_print
+      !! MF6-COUPLING step 4, PRINT ONLY: mf6_withheld_chan.out, one row per SWAT+ channel object, so the SWAT+ aquifer
+      !! return that MF6 replaced at a channel (Q1130 M1, aq_withheld_ob) reads beside what MF6's SFR gave and took in
+      !! that channel's own reaches over the same days. status: ok | no_reach (no SFR reach of the baseflow map carries
+      !! this gis, or the gis is outside the map: gained and lost print '-', never 0) | shared_gis (another channel
+      !! object carries the same gis, so the two rows repeat one exchange). Volumes m3 since the coupling began.
+      use hydrograph_module, only : ob, sp_ob
+      implicit none
+      integer :: iu, i, g, e, r, nch, nnone, nshared
+      integer, allocatable :: nre(:), nob(:)
+      real(c_double) :: tw, tg, tl, wnone
+      character(len=10) :: st
+      allocate (nre(0:max_gis), nob(0:max_gis)); nre = 0; nob = 0
+      do e = 1, n_bf
+        r = bf_reach(e)
+        if (r >= 0 .and. r < n_sfr) nre(bf_gis(e)) = nre(bf_gis(e)) + 1
+      end do
+      do i = 1, sp_ob%objs
+        if (ob(i)%typ /= "chandeg" .and. ob(i)%typ /= "cha") cycle
+        if (ob(i)%gis_id >= 0 .and. ob(i)%gis_id <= max_gis) nob(int(ob(i)%gis_id)) = nob(int(ob(i)%gis_id)) + 1
+      end do
+      nch = 0; nnone = 0; nshared = 0
+      tw = 0.0_c_double; tg = 0.0_c_double; tl = 0.0_c_double; wnone = 0.0_c_double
+      open (newunit=iu, file="mf6_withheld_chan.out", status="replace", action="write")
+      write (iu,'(a,i0,a)') "# SWAT+ aquifer return withheld at each channel and MF6's SFR exchange in its reaches, m3 over ", &
+        mf6_daycount, " coupled days"
+      write (iu,'(a)') "# sfr_lost is negative (stream to aquifer); '-' = no SFR reach to read, not zero"
+      write (iu,'(a)') "  object       gis  reaches  status           withheld_m3     sfr_gained_m3       sfr_lost_m3"
+      do i = 1, sp_ob%objs
+        if (ob(i)%typ /= "chandeg" .and. ob(i)%typ /= "cha") cycle
+        nch = nch + 1
+        tw = tw + aq_withheld_ob(i)
+        g = -1
+        if (ob(i)%gis_id >= 0 .and. ob(i)%gis_id <= max_gis) g = int(ob(i)%gis_id)
+        if (g >= 0) then
+          if (nre(g) == 0) g = -1
+        end if
+        if (g < 0) then
+          nnone = nnone + 1
+          wnone = wnone + aq_withheld_ob(i)
+          write (iu,'(i8,1x,i9,1x,i8,2x,a10,1x,es18.8,2(1x,a17))') i, ob(i)%gis_id, 0, "no_reach  ", aq_withheld_ob(i), &
+            "                -", "                -"
+          cycle
+        end if
+        st = "ok"
+        if (nob(g) > 1) then
+          st = "shared_gis"
+          nshared = nshared + 1
+        else
+          tg = tg + wp_gain(g)
+          tl = tl + wp_loss(g)
+        end if
+        write (iu,'(i8,1x,i9,1x,i8,2x,a10,1x,es18.8,2(1x,es17.8))') i, ob(i)%gis_id, nre(g), st, aq_withheld_ob(i), &
+          wp_gain(g), wp_loss(g)
+      end do
+      close (iu)
+      !! each total checks against the summary's own lines: withheld = sum(aq_withheld_ob); gained and lost = the SFR
+      !! exchange line, less any reach whose gis no channel object carries and less shared_gis rows (counted once, here not at all)
+      write (*,'(a,i0,a,i0,a,i0,a)') "   per-channel print (mf6_withheld_chan.out): ", nch, " channel rows, ", nnone, &
+        " with no SFR reach, ", nshared, " on a shared gis"
+      write (*,'(a,es16.8,a,es16.8,a)') "   per-channel print: withheld in the rows ", tw, " m3, of it at channels with no SFR reach ", &
+        wnone, " m3"
+      write (*,'(a,es16.8,a,es16.8,a,es16.8,a,es16.8,a)') "   per-channel print: SFR gained in the ok rows ", tg, " m3, lost ", tl, &
+        " m3; over every mapped reach gained ", sum(wp_gain), " m3, lost ", sum(wp_loss), " m3"
+      end subroutine mf6_withheld_print
 
       !! ================================================================
       subroutine mf6_coupler_finalize
@@ -946,6 +1042,7 @@
       !! Q1130: es16.8 (9 significant digits) so each summary number checks against the per-day file and MF6's listing
       if (bf_ready) write (*,'(a,es16.8,a)') &
         "   SWAT+ aquifer return withheld from channels (replaced by MF6) = ", sum(aq_withheld_ob), " m3"
+      if (bf_ready) call mf6_withheld_print
       if (bf_ready) then
         write (*,'(a,es16.8,a,es16.8,a,es16.8,a)') "   channel floor: unmet MF6 loss carried back to MF6 ", &
           cb_carried, " m3, unplaced ", cb_unplaced, " m3, left at end ", sum(unmet_chan), " m3"

@@ -321,6 +321,25 @@
       integer :: sd_cyc_iu = 0           !! mf6_sameday_cycle.out, as sd_iu
       integer :: sd_cyc_days = 0         !! the run's days closed by cycle
       real(c_double) :: sd_cyc_gmax = 0.0_c_double       !! and the largest G among them
+      !! MF6 coupling step 5b: a cycle of more than two states (key cycle_period of mf6_sameday.con; without the key
+      !! nothing below is used and the rule above runs as it stands). The loop keeps the first trials of the 8 tests
+      !! before the newest and a run for each period p from 2 to the key's value. BACK at p = T(n) is within the loop's
+      !! tolerance of T(n-p) at every driven channel; FORTH at p = T(n) is outside it, at one channel at least, of one
+      !! at least of the p - 1 trials before. A test under the mean rule, after an iteration MODFLOW 6 flagged converged,
+      !! with the p trials before of T(n)'s kind, that is BACK and FORTH at p adds one to p's run; any other test sets
+      !! p's run to 0. The period named is the smallest whose run is at sd_cyc_need or more; G is the largest
+      !! per-channel distance between any two of that period's trials (the newest and the p - 1 before); at or under
+      !! the cycle key's value the day closes as above. At p = 2 the test and G are the rule's above. Registration:
+      !! documents/ops/mf6-coupling-step5-2026-12-09/STEP5B_REGISTRATION.md (SWATGenX repo).
+      logical :: sd_cyc_per = .false.                    !! the key cycle_period was given
+      integer, parameter :: sd_cyc_hmax = 8              !! the longest period, and the trials kept
+      integer :: sd_cyc_pmax = 2                         !! the key's value, 2 to sd_cyc_hmax
+      real(c_double), allocatable :: sd_cyc_th(:,:)      !! (value, k): the first trial of the test k tests before the newest
+      integer :: sd_cyc_kh(sd_cyc_hmax) = -1             !! their kinds
+      integer :: sd_cyc_nh = 0                           !! this day's trials held in sd_cyc_th
+      integer :: sd_cyc_runp(2:sd_cyc_hmax) = 0          !! this day's run at each period
+      integer :: sd_cyc_p = 0                            !! the period named at the newest test (0 = no run at sd_cyc_need)
+      integer :: sd_cyc_days_p = 0                       !! the run's days closed at a period above 2
 
       !! ---- PFAS down-coupling (M4b): SWAT+ leaching -> GWT SRC mass source --
       integer :: n_leach = 0        !! number of HRU->SRC-cell leaching links
@@ -1598,8 +1617,14 @@
         end if
         if (sd_cycle > 0.0_c_double) then
           !! MF6 coupling step 5: the count checks against the rows of mf6_sameday_cycle.out
-          write (*,'(a,i0,a,es12.5,a)') "   same-day cycle: days closed by cycle ", sd_cyc_days, "; largest cycle ", &
-            sd_cyc_gmax, " m3 (rows: mf6_sameday_cycle.out)"
+          if (sd_cyc_per) then
+            write (*,'(a,i0,a,es12.5,a,i0,a)') "   same-day cycle: days closed by cycle ", sd_cyc_days, &
+              "; largest cycle ", sd_cyc_gmax, " m3; days closed at a period above 2: ", sd_cyc_days_p, &
+              " (rows: mf6_sameday_cycle.out)"
+          else
+            write (*,'(a,i0,a,es12.5,a)') "   same-day cycle: days closed by cycle ", sd_cyc_days, "; largest cycle ", &
+              sd_cyc_gmax, " m3 (rows: mf6_sameday_cycle.out)"
+          end if
           if (sd_cyc_iu /= 0) close (sd_cyc_iu)
         end if
         if (sd_iu /= 0) close (sd_iu)
@@ -2412,6 +2437,10 @@
       !!                                                       trials held for 8 tests, at or under this size at every
       !!                                                       channel, closes the day on record. Not in the mode line:
       !!                                                       sameday_setup prints its own line. Once only
+      !!   cycle_period  2..8              (default 2; needs cycle)  step 5b: the longest cycle asked about, in states.
+      !!                                                       With the key the loop keeps a run for each period from
+      !!                                                       2 to this, and the cycle prints name the period. Not
+      !!                                                       in the mode line. Once only
       !!   plant      none | second_push | drop_channel | inproc_trial | replay_prev | child_open | child_write | break_iter
       use iso_fortran_env, only : int64
       implicit none
@@ -2424,8 +2453,8 @@
       type(c_funptr) :: fp
       integer(int64) :: nb
       integer :: iu, ios, ix, i
-      logical :: have, rule_set, cyc_set
-      rule_set = .false.; cyc_set = .false.
+      logical :: have, rule_set, cyc_set, per_set
+      rule_set = .false.; cyc_set = .false.; per_set = .false.
       inquire (file="mf6_sameday.con", exist=have)
       if (.not. have) then
         sd_mode = " MF6 COUPLER: same-day OFF (no mf6_sameday.con)"
@@ -2513,6 +2542,12 @@
             if (.not. (sd_cycle > 0.0_c_double .and. sd_cycle <= huge(sd_cycle))) ios = 1
           end if
           if (ios /= 0) sd_cycle = 0.0_c_double
+        case ("cycle_period")
+          if (per_set) call coupler_fatal("mf6_sameday.con: key cycle_period is given twice")
+          per_set = .true.
+          read (val,*,iostat=ios) sd_cyc_pmax
+          if (ios == 0 .and. (sd_cyc_pmax < 2 .or. sd_cyc_pmax > sd_cyc_hmax)) ios = 1
+          if (ios /= 0) sd_cyc_pmax = 2
         case ("plant")
           select case (trim(val))
           case ("none", "second_push", "drop_channel", "inproc_trial", "replay_prev", "child_open", "child_write", "break_iter")
@@ -2537,6 +2572,10 @@
       if (.not. sd_same) sd_prop = .false.
       if (.not. sd_same .and. sd_hold /= 0) call coupler_fatal( &
         "mf6_sameday.con: hold is for exchange sameday (the lagged mode has no exchange loop to hold)")
+      if (per_set .and. .not. cyc_set) call coupler_fatal("mf6_sameday.con: cycle_period needs cycle")
+      if (.not. sd_same .and. per_set) call coupler_fatal( &
+        "mf6_sameday.con: cycle_period is for exchange sameday (the lagged mode has no exchange loop to close)")
+      sd_cyc_per = per_set
       if (.not. sd_same .and. cyc_set) call coupler_fatal( &
         "mf6_sameday.con: cycle is for exchange sameday (the lagged mode has no exchange loop to close)")
       select case (trim(sd_plant))
@@ -2758,6 +2797,9 @@
       if (sd_cycle > 0.0_c_double) then
         allocate (sd_cyc_t1(size(drv_hin)), sd_cyc_t2(size(drv_hin)))
         sd_cyc_t1 = 0.0_c_double; sd_cyc_t2 = 0.0_c_double
+        if (sd_cyc_per) then
+          allocate (sd_cyc_th(size(drv_hin), sd_cyc_hmax)); sd_cyc_th = 0.0_c_double
+        end if
       end if
       allocate (sd_bf_old(0:max_gis)); sd_bf_old = 0.0_c_double
       allocate (sd_gain(0:max_gis), sd_loss(0:max_gis), sd_supply(0:max_gis), sd_share(0:max_gis), sd_shared(0:max_gis))
@@ -2812,20 +2854,40 @@
         end if
         if (sd_cycle > 0.0_c_double) then
           !! MF6 coupling step 5: the key's own line, and one row for each day closed by cycle
-          write (cmsg,'(a,es12.5,a,i0,a)') " MF6 COUPLER: same-day cycle ", sd_cycle, &
-            " m3: a day whose trials go back and forth between two states for ", sd_cyc_need, &
-            " tests in a row (under the mean rule, MODFLOW 6 flagged converged, the trials of one kind), by no more " // &
-            "than this at any channel, closes by cycle (rows: mf6_sameday_cycle.out)"
-          write (*,'(a)') trim(cmsg)
-          open (newunit=sd_cyc_iu, file="mf6_sameday_cycle.out", status="replace", action="write")
-          write (sd_cyc_iu,'(a)') trim(adjustl(cmsg))
-          write (sd_cyc_iu,'(a)') "day sweeps run g_m3 g_gis nout dmax_m3 dmax_gis inflow_g_m3   (MF6 coupling step 5, " // &
-            "per day closed by cycle: sweeps = flow outer iterations of the day; run = tests in a row that were back " // &
-            "and forth; g = the largest per-channel distance between the newest trial and the trial of the test " // &
-            "before, and its channel; nout = driven channels outside the loop's tolerance at the close; dmax = the " // &
-            "largest distance of the committed trial from the inflows MODFLOW 6 last used, and its channel; inflow_g " // &
-            "= the inflow MODFLOW 6 last used at g's channel)"
-          flush (sd_cyc_iu)
+          if (sd_cyc_per) then
+            !! step 5b: with the key cycle_period the line and the header name the period
+            write (cmsg,'(a,es12.5,a,i0,a,i0,a,i0,a)') " MF6 COUPLER: same-day cycle ", sd_cycle, " m3, cycle_period ", &
+              sd_cyc_pmax, ": a day whose trials go round a cycle of 2 to ", sd_cyc_pmax, " states for ", sd_cyc_need, &
+              " tests in a row (under the mean rule, MODFLOW 6 flagged converged, the trials of one kind), by no " // &
+              "more than this between any two of the cycle's trials at any channel, closes by cycle (rows: " // &
+              "mf6_sameday_cycle.out)"
+            write (*,'(a)') trim(cmsg)
+            open (newunit=sd_cyc_iu, file="mf6_sameday_cycle.out", status="replace", action="write")
+            write (sd_cyc_iu,'(a)') trim(adjustl(cmsg))
+            write (sd_cyc_iu,'(a)') "day sweeps run g_m3 g_gis nout dmax_m3 dmax_gis inflow_g_m3 period   (MF6 coupling " // &
+              "step 5b, per day closed by cycle: sweeps = flow outer iterations of the day; period = the cycle's " // &
+              "states, the smallest period whose run reached its count; run = tests in a row that were back and " // &
+              "forth at that period; g = the largest per-channel distance between any two of the cycle's trials " // &
+              "(the newest and the period - 1 before), and its channel; nout = driven channels outside the loop's " // &
+              "tolerance at the close; dmax = the largest distance of the committed trial from the inflows MODFLOW " // &
+              "6 last used, and its channel; inflow_g = the inflow MODFLOW 6 last used at g's channel)"
+            flush (sd_cyc_iu)
+          else
+            write (cmsg,'(a,es12.5,a,i0,a)') " MF6 COUPLER: same-day cycle ", sd_cycle, &
+              " m3: a day whose trials go back and forth between two states for ", sd_cyc_need, &
+              " tests in a row (under the mean rule, MODFLOW 6 flagged converged, the trials of one kind), by no more " // &
+              "than this at any channel, closes by cycle (rows: mf6_sameday_cycle.out)"
+            write (*,'(a)') trim(cmsg)
+            open (newunit=sd_cyc_iu, file="mf6_sameday_cycle.out", status="replace", action="write")
+            write (sd_cyc_iu,'(a)') trim(adjustl(cmsg))
+            write (sd_cyc_iu,'(a)') "day sweeps run g_m3 g_gis nout dmax_m3 dmax_gis inflow_g_m3   (MF6 coupling step 5, " // &
+              "per day closed by cycle: sweeps = flow outer iterations of the day; run = tests in a row that were back " // &
+              "and forth; g = the largest per-channel distance between the newest trial and the trial of the test " // &
+              "before, and its channel; nout = driven channels outside the loop's tolerance at the close; dmax = the " // &
+              "largest distance of the committed trial from the inflows MODFLOW 6 last used, and its channel; inflow_g " // &
+              "= the inflow MODFLOW 6 last used at g's channel)"
+            flush (sd_cyc_iu)
+          end if
         end if
         if (sd_hold /= 0) then
           !! TWO-WAY-SD-NONCONV: one row for each flow iteration the test calls broken, or that the loop held
@@ -2954,6 +3016,9 @@
         cyc_close = .false.
         if (sd_cycle > 0.0_c_double) then
           sd_cyc_n = 0; sd_cyc_run = 0
+          if (sd_cyc_per) then
+            sd_cyc_nh = 0; sd_cyc_runp = 0; sd_cyc_p = 0
+          end if
         end if
         do
           !! TWO-WAY-SD-NONCONV: after a held iteration there is no new exchange, so no trial and no test: the loop goes
@@ -2968,7 +3033,13 @@
               call inflow_change (sd_hin_new, sd_hin_push, dmax, gmax, within)
               call sweep_record (int(conv), meanpush, kind, dmax, gmax)
               !! step 5: the cycle question, on the first trial of this test. It decides nothing if the test passes
-              if (sd_cycle > 0.0_c_double) call cycle_step (kind, int(conv), meanpush, cyc_close)
+              if (sd_cycle > 0.0_c_double) then
+                if (sd_cyc_per) then
+                  call cycle_step_p (kind, int(conv), meanpush, cyc_close)
+                else
+                  call cycle_step (kind, int(conv), meanpush, cyc_close)
+                end if
+              end if
               if (conv == 1_c_int .and. within) then
                 if (kind == 1) exit             !! a trial that applied the volume: the committed pass replays it
                 !! a share trial passed: the trial that applies the volume under the same exchange decides. It is the
@@ -3012,9 +3083,16 @@
             if (sd_hold /= 0) write (msg(len_trim(msg)+1:),'(a,i0,a,l1)') "; held sweeps of the day ", sd_d_held, &
               ", held at the stop ", held
             if (sd_cycle > 0.0_c_double) then
-              if (sd_cyc_run >= sd_cyc_need) write (msg(len_trim(msg)+1:),'(a,es12.5,a,i0,a,es12.5,a,i0,a)') &
-                "; a two-state cycle of ", sd_cyc_g, " m3 at the channel with gis ", sd_cyc_gg, ", over the cycle bar ", &
-                sd_cycle, " m3, for ", sd_cyc_run, " tests in a row"
+              if (sd_cyc_run >= sd_cyc_need .and. sd_cyc_per .and. sd_cyc_p > 2) then
+                !! step 5b: the smallest period whose run is at its count
+                write (msg(len_trim(msg)+1:),'(a,i0,a,es12.5,a,i0,a,es12.5,a,i0,a)') "; a cycle of ", sd_cyc_p, &
+                  " states of ", sd_cyc_g, " m3 at the channel with gis ", sd_cyc_gg, ", over the cycle bar ", &
+                  sd_cycle, " m3, for ", sd_cyc_run, " tests in a row"
+              else if (sd_cyc_run >= sd_cyc_need) then
+                write (msg(len_trim(msg)+1:),'(a,es12.5,a,i0,a,es12.5,a,i0,a)') &
+                  "; a two-state cycle of ", sd_cyc_g, " m3 at the channel with gis ", sd_cyc_gg, ", over the cycle bar ", &
+                  sd_cycle, " m3, for ", sd_cyc_run, " tests in a row"
+              end if
             end if
             call sd_write_row                   !! after the message: the row's writer clears the day's counts
             call coupler_fatal(trim(msg))
@@ -3252,6 +3330,68 @@
       end subroutine cycle_step
 
       !! ================================================================
+      subroutine cycle_step_p (kind, cv, meanpush, hit)
+      !! MF6 coupling step 5b: the cycle question of one test at every period from 2 to sd_cyc_pmax (see sd_cyc_per).
+      !! Arguments as cycle_step's. hit: a run has reached sd_cyc_need and the G of the smallest such period is at or
+      !! under the cycle key's value. At period 2 the test is cycle_step's and G is its G.
+      implicit none
+      integer, intent(in) :: kind, cv, meanpush
+      logical, intent(out) :: hit
+      real(c_double) :: d(sd_cyc_hmax), dd
+      integer :: g(sd_cyc_hmax), n(sd_cyc_hmax), p, i, j, m, gg, nn
+      logical :: asked, ok
+      hit = .false.; sd_cyc_p = 0
+      m = min(sd_cyc_nh, sd_cyc_pmax)
+      asked = (meanpush == 1 .and. cv == 1 .and. m >= 2)
+      d = 0.0_c_double; g = -1; n = 0
+      if (asked) then
+        do i = 1, m
+          call trial_distance (sd_hin_new, sd_cyc_th(:,i), d(i), g(i), n(i))
+        end do
+      end if
+      do p = 2, sd_cyc_pmax
+        ok = .false.
+        if (asked .and. p <= m) then
+          !! the p trials before of this trial's kind; back at lag p at every channel; forth at one lag under p
+          ok = all(sd_cyc_kh(1:p) == kind) .and. n(p) == 0 .and. any(n(1:p-1) > 0)
+        end if
+        if (ok) then
+          sd_cyc_runp(p) = sd_cyc_runp(p) + 1
+        else
+          sd_cyc_runp(p) = 0
+        end if
+        if (sd_cyc_p == 0 .and. sd_cyc_runp(p) >= sd_cyc_need) sd_cyc_p = p
+      end do
+      if (sd_cyc_p > 0) then
+        !! G over the period's trials: the newest against the p - 1 before (in hand), then those among themselves
+        p = sd_cyc_p
+        sd_cyc_run = sd_cyc_runp(p)
+        sd_cyc_g = d(1); sd_cyc_gg = g(1)
+        do i = 2, p - 1
+          if (d(i) > sd_cyc_g) then
+            sd_cyc_g = d(i); sd_cyc_gg = g(i)
+          end if
+        end do
+        do i = 1, p - 2
+          do j = i + 1, p - 1
+            call trial_distance (sd_cyc_th(:,i), sd_cyc_th(:,j), dd, gg, nn)
+            if (dd > sd_cyc_g) then
+              sd_cyc_g = dd; sd_cyc_gg = gg
+            end if
+          end do
+        end do
+        hit = (sd_cyc_g <= sd_cycle)
+      else
+        sd_cyc_run = 0
+      end if
+      do i = min(sd_cyc_nh, sd_cyc_hmax - 1), 1, -1
+        sd_cyc_th(:,i+1) = sd_cyc_th(:,i); sd_cyc_kh(i+1) = sd_cyc_kh(i)
+      end do
+      sd_cyc_th(:,1) = sd_hin_new(:); sd_cyc_kh(1) = kind
+      sd_cyc_nh = min(sd_cyc_nh + 1, sd_cyc_hmax)
+      end subroutine cycle_step_p
+
+      !! ================================================================
       subroutine cycle_row (dmax, gmax)
       !! MF6 coupling step 5: the row of a day closed by cycle, and the run's totals. dmax and gmax: the committed
       !! trial's largest distance from the inflows MODFLOW 6 last used, and its channel.
@@ -3268,9 +3408,15 @@
       end if
       sd_cyc_days = sd_cyc_days + 1
       sd_cyc_gmax = max(sd_cyc_gmax, sd_cyc_g)
+      if (sd_cyc_per .and. sd_cyc_p > 2) sd_cyc_days_p = sd_cyc_days_p + 1
       if (sd_cyc_iu /= 0) then
-        write (sd_cyc_iu,'(i0,2(1x,i0),1x,es16.8,2(1x,i0),1x,es16.8,1x,i0,1x,es16.8)') mf6_daycount, sd_d_sweeps, &
-          sd_cyc_run, sd_cyc_g, sd_cyc_gg, sd_d_nout, dmax, gmax, s
+        if (sd_cyc_per) then
+          write (sd_cyc_iu,'(i0,2(1x,i0),1x,es16.8,2(1x,i0),1x,es16.8,1x,i0,1x,es16.8,1x,i0)') mf6_daycount, &
+            sd_d_sweeps, sd_cyc_run, sd_cyc_g, sd_cyc_gg, sd_d_nout, dmax, gmax, s, sd_cyc_p
+        else
+          write (sd_cyc_iu,'(i0,2(1x,i0),1x,es16.8,2(1x,i0),1x,es16.8,1x,i0,1x,es16.8)') mf6_daycount, sd_d_sweeps, &
+            sd_cyc_run, sd_cyc_g, sd_cyc_gg, sd_d_nout, dmax, gmax, s
+        end if
         flush (sd_cyc_iu)
       end if
       end subroutine cycle_row

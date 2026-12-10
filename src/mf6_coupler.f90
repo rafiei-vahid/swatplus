@@ -352,6 +352,7 @@
       !! documents/ops/mf6-coupling-step5-2026-12-09/STEP5C_REGISTRATION.md (SWATGenX repo).
       real(c_double), allocatable :: sd_tvec(:)          !! what a trial's child returns: the slots of drv_hin, then its U
       real(c_double) :: sd_un_new = 0.0_c_double         !! U of the newest trial
+      real(c_double) :: sd_un_trial = 0.0_c_double       !! inside a trial pass: what its channel floor has noted so far
       real(c_double) :: sd_un_h(sd_cyc_hmax) = 0.0_c_double   !! the wait's newest values of U (1 = the test in hand)
       integer :: sd_un_n = 0                             !! tests of this day's wait so far (0 = no wait)
       integer :: sd_un_iu = 0                            !! mf6_sameday_unmet.out, as sd_iu
@@ -1779,7 +1780,17 @@
       implicit none
       integer, intent(in) :: gis
       real, intent(in) :: vol
-      if (sd_trial) return                     !! Q1167: a trial pass records nothing
+      if (sd_trial) then
+        !! Q1167: a trial pass records nothing in unmet_chan. Step 5c: it sums what the floor would have noted, under
+        !! the committed pass's own bounds on gis, for the trial to return (sd_trial_body)
+        if (allocated(unmet_chan)) then
+          if (gis >= 0 .and. gis <= max_gis) then
+            !$omp atomic
+            sd_un_trial = sd_un_trial + real(vol, c_double)
+          end if
+        end if
+        return
+      end if
       if (allocated(unmet_chan)) then
         if (gis >= 0 .and. gis <= max_gis) unmet_chan(gis) = unmet_chan(gis) + real(vol, c_double)
       end if
@@ -2927,7 +2938,8 @@
             "over channels of what the channel floor noted in the trial that applies the volume under the test's " // &
             "exchange; least = the least unmet of the newest period tests, -1 with fewer in hand; close = -1 the day " // &
             "goes on, 0 unmet at or under the tolerance, 1 unmet the least of the newest period's, 2 the wait at " // &
-            "twice the period, 3 the sweep cap reached)"
+            "twice the period, 3 the sweep cap reached; in mf6_sameday_sweeps.out the volume trial that follows a " // &
+            "share test is kind 3 when the day closes on it and kind 4 when the day goes on)"
           flush (sd_un_iu)
         end if
         if (sd_hold /= 0) then
@@ -3105,14 +3117,17 @@
               if (cyc_close) then
                 !! step 5c: the cycle test holds at this test. Its U is the unmet volume of the trial that applies the
                 !! volume under the exchange in hand: a volume trial is that trial already, a share trial is followed
-                !! by one (step 5b's closing trial, now run at every test of a wait)
+                !! by one (step 5b's closing trial, now run at every test of a wait). In the sweeps record that trial is
+                !! kind 3 when the day closes on it, as before, and kind 4 when the day goes on
                 if (kind /= 1) then
                   sd_hin_keep(:) = sd_hin_new(:)
                   call run_trial (mf6_daycount)
                   call inflow_change (sd_hin_new, sd_hin_push, dmax, gmax, within)
-                  call sweep_record (int(conv), meanpush, 3, dmax, gmax)
+                  call unmet_step (kind, cl)
+                  call sweep_record (int(conv), meanpush, merge(3, 4, cl >= 0), dmax, gmax)
+                else
+                  call unmet_step (kind, cl)
                 end if
-                call unmet_step (kind, cl)
                 if (cl >= 0) then
                   !! step 5: the day closes by cycle. As at an ordinary close the day's last trial applies the volume
                   !! under the exchange in hand, and that trial is the one just read
@@ -3288,12 +3303,11 @@
       implicit none
       real(c_double), intent(out) :: vec(:)
       integer :: istat, iu, n
-      real(c_double) :: u0
       sd_trial = .true.
       !! step 5c: vec is the slots of drv_hin and one more, the unmet volume the channel floor notes in this pass
+      !! (mf6_note_unmet sums it in sd_un_trial while sd_trial is set; unmet_chan itself is not touched by a trial)
       n = size(vec) - 1
-      u0 = 0.0_c_double
-      if (allocated(unmet_chan)) u0 = sum(unmet_chan)
+      sd_un_trial = 0.0_c_double
       if (sd_in_solve) then
         call fpe_restore(sd_halt)               !! the engine's own floating-point halting, as in the committed pass
         istat = chdir(trim(sd_cwd0))
@@ -3310,7 +3324,7 @@
       vec(:) = 0.0_c_double
       call sd_walk (2)
       call drive_capture_into (vec(1:n))
-      if (allocated(unmet_chan)) vec(n + 1) = sum(unmet_chan) - u0
+      vec(n + 1) = sd_un_trial
       sd_trial = .false.
       end subroutine sd_trial_body
 

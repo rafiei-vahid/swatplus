@@ -340,6 +340,25 @@
       integer :: sd_cyc_runp(2:sd_cyc_hmax) = 0          !! this day's run at each period
       integer :: sd_cyc_p = 0                            !! the period named at the newest test (0 = no run at sd_cyc_need)
       integer :: sd_cyc_days_p = 0                       !! the run's days closed at a period above 2
+      !! MF6 coupling step 5c: a cycle day keeps the state of its round with the least unmet volume. U of a test is the
+      !! sum over channels of what the channel floor notes (mf6_note_unmet) in the trial that applies the volume under
+      !! the test's exchange; a trial's child returns it beside its inflows (the last slot of sd_tvec). From the cycle
+      !! test's hit on, every test gets its U (a share test is followed by the volume trial), and the day closes at the
+      !! first such test where U is at or under the loop's absolute tolerance (close 0), or where the newest p values
+      !! of U are in hand and U is the least of them (close 1), p being the period named at that test. The wait cannot
+      !! stop a day: at 2p tests of a wait (close 2), or with the sweep cap reached (close 3), the day closes at the
+      !! test in hand, as step 5b closed it. If the cycle test stops holding, the wait ends and its values are dropped.
+      !! Without the cycle key, or on a day with no hit, none of this runs. Registration:
+      !! documents/ops/mf6-coupling-step5-2026-12-09/STEP5C_REGISTRATION.md (SWATGenX repo).
+      real(c_double), allocatable :: sd_tvec(:)          !! what a trial's child returns: the slots of drv_hin, then its U
+      real(c_double) :: sd_un_new = 0.0_c_double         !! U of the newest trial
+      real(c_double) :: sd_un_h(sd_cyc_hmax) = 0.0_c_double   !! the wait's newest values of U (1 = the test in hand)
+      integer :: sd_un_n = 0                             !! tests of this day's wait so far (0 = no wait)
+      integer :: sd_un_iu = 0                            !! mf6_sameday_unmet.out, as sd_iu
+      integer :: sd_un_lastday = 0                       !! the newest day with a test of a wait
+      integer :: sd_un_days = 0                          !! the run's days with a test of a wait
+      integer :: sd_un_tests = 0                         !! the run's tests of a wait
+      integer :: sd_un_close(0:3) = 0                    !! the run's closes of each kind
 
       !! ---- PFAS down-coupling (M4b): SWAT+ leaching -> GWT SRC mass source --
       integer :: n_leach = 0        !! number of HRU->SRC-cell leaching links
@@ -1626,6 +1645,11 @@
               sd_cyc_gmax, " m3 (rows: mf6_sameday_cycle.out)"
           end if
           if (sd_cyc_iu /= 0) close (sd_cyc_iu)
+          !! MF6 coupling step 5c: the counts check against the rows of mf6_sameday_unmet.out
+          write (*,'(a,i0,a,i0,a,4(1x,i0),a)') "   same-day unmet: days with a wait ", sd_un_days, "; tests of a wait ", &
+            sd_un_tests, "; closes at or under the tolerance, at the least, at twice the period, at the cap:", &
+            sd_un_close(0:3), " (rows: mf6_sameday_unmet.out)"
+          if (sd_un_iu /= 0) close (sd_un_iu)
         end if
         if (sd_iu /= 0) close (sd_iu)
         if (sd_sw_iu /= 0) close (sd_sw_iu)
@@ -2794,6 +2818,8 @@
 
       allocate (sd_hin_new(size(drv_hin)), sd_hin_push(size(drv_hin)), sd_hin_keep(size(drv_hin)))
       sd_hin_new = 0.0_c_double; sd_hin_push = 0.0_c_double; sd_hin_keep = 0.0_c_double
+      allocate (sd_tvec(size(drv_hin) + 1))               !! step 5c: a trial returns its unmet volume in the last slot
+      sd_tvec = 0.0_c_double
       if (sd_cycle > 0.0_c_double) then
         allocate (sd_cyc_t1(size(drv_hin)), sd_cyc_t2(size(drv_hin)))
         sd_cyc_t1 = 0.0_c_double; sd_cyc_t2 = 0.0_c_double
@@ -2888,6 +2914,21 @@
               "= the inflow MODFLOW 6 last used at g's channel)"
             flush (sd_cyc_iu)
           end if
+          !! MF6 coupling step 5c: the rule's own line, and one row for each test of a wait
+          write (cmsg,'(a,es12.5,a)') " MF6 COUPLER: same-day unmet: from the cycle test's hit a day closes at the " // &
+            "first test whose unmet volume is at or under ", sd_tol_abs, " m3 or is the least of the newest period's " // &
+            "(rows: mf6_sameday_unmet.out)"
+          write (*,'(a)') trim(cmsg)
+          open (newunit=sd_un_iu, file="mf6_sameday_unmet.out", status="replace", action="write")
+          write (sd_un_iu,'(a)') trim(adjustl(cmsg))
+          write (sd_un_iu,'(a)') "day sweep kind period unmet_m3 least_m3 close   (MF6 coupling step 5c, per test from " // &
+            "the cycle test's hit on: sweep = flow outer iterations of the day so far; kind = the test's trial, 0 a " // &
+            "share trial, 1 a trial that applied the volume; period = the period named at the test; unmet = the sum " // &
+            "over channels of what the channel floor noted in the trial that applies the volume under the test's " // &
+            "exchange; least = the least unmet of the newest period tests, -1 with fewer in hand; close = -1 the day " // &
+            "goes on, 0 unmet at or under the tolerance, 1 unmet the least of the newest period's, 2 the wait at " // &
+            "twice the period, 3 the sweep cap reached)"
+          flush (sd_un_iu)
         end if
         if (sd_hold /= 0) then
           !! TWO-WAY-SD-NONCONV: one row for each flow iteration the test calls broken, or that the loop held
@@ -2987,7 +3028,7 @@
       integer(c_int) :: one, conv
       real(c_double) :: tnow, tprev, tday, dt0, dmax
       logical :: within, pushed, held, found, cyc_close
-      integer :: it0
+      integer :: it0, cl
       character(len=500) :: msg
 
       mf6_daycount = mf6_daycount + 1          !! the day is counted here; mf6_coupler_step only closes it
@@ -3016,6 +3057,7 @@
         cyc_close = .false.
         if (sd_cycle > 0.0_c_double) then
           sd_cyc_n = 0; sd_cyc_run = 0
+          sd_un_n = 0
           if (sd_cyc_per) then
             sd_cyc_nh = 0; sd_cyc_runp = 0; sd_cyc_p = 0
           end if
@@ -3061,15 +3103,29 @@
                 end if
               end if
               if (cyc_close) then
-                !! step 5: the day closes by cycle. As at an ordinary close the day's last trial applies the volume
-                !! under the exchange in hand: a volume trial is that trial already, a share trial is followed by one
+                !! step 5c: the cycle test holds at this test. Its U is the unmet volume of the trial that applies the
+                !! volume under the exchange in hand: a volume trial is that trial already, a share trial is followed
+                !! by one (step 5b's closing trial, now run at every test of a wait)
                 if (kind /= 1) then
+                  sd_hin_keep(:) = sd_hin_new(:)
                   call run_trial (mf6_daycount)
                   call inflow_change (sd_hin_new, sd_hin_push, dmax, gmax, within)
                   call sweep_record (int(conv), meanpush, 3, dmax, gmax)
                 end if
-                call cycle_row (dmax, gmax)
-                exit
+                call unmet_step (kind, cl)
+                if (cl >= 0) then
+                  !! step 5: the day closes by cycle. As at an ordinary close the day's last trial applies the volume
+                  !! under the exchange in hand, and that trial is the one just read
+                  call cycle_row (dmax, gmax)
+                  exit
+                end if
+                if (kind /= 1) then
+                  !! the day goes on: the share trial's inflows are the test's, as after a volume trial that did not pass
+                  sd_hin_new(:) = sd_hin_keep(:)
+                  call inflow_change (sd_hin_new, sd_hin_push, dmax, gmax, within)
+                end if
+              else if (sd_un_n > 0) then
+                sd_un_n = 0                     !! step 5c: the cycle test stopped holding; the wait ends
               end if
             end if
           end if
@@ -3201,8 +3257,9 @@
 
       !! ================================================================
       subroutine run_trial (day)
-      !! Q1167: one trial of phase 2 in a discarded copy of the process; its inflows come back in sd_hin_new. Any failure of
-      !! the child is a named stop with the day and the trial's number.
+      !! Q1167: one trial of phase 2 in a discarded copy of the process; its inflows come back in sd_hin_new and (step 5c)
+      !! the volume its channel floor noted in sd_un_new. Any failure of the child is a named stop with the day and the
+      !! trial's number.
       use mf6_trial, only : trial_run
       implicit none
       integer, intent(in) :: day
@@ -3210,24 +3267,33 @@
       character(len=200) :: why
       character(len=300) :: msg
       sd_d_trials = sd_d_trials + 1
-      call trial_run (sd_trial_body, sd_hin_new, sd_wait, trim(sd_plant) == "inproc_trial", ok, why)
+      call trial_run (sd_trial_body, sd_tvec, sd_wait, trim(sd_plant) == "inproc_trial", ok, why)
       if (.not. ok) then
         write (msg,'(a,i0,a,i0,a,a)') "same-day: coupled day ", day, ", trial ", sd_d_trials, ": ", trim(why)
         call coupler_fatal(trim(msg))
       end if
+      !! step 5c: the inflows as before, and the trial's unmet volume from the vector's last slot
+      sd_hin_new(:) = sd_tvec(1:size(sd_hin_new))
+      sd_un_new = sd_tvec(size(sd_tvec))
       end subroutine run_trial
 
       !! ================================================================
       subroutine sd_trial_body (vec)
       !! Q1167: what a trial child runs: phase 2 as the committed pass will run it, then the same capture that feeds the
-      !! drive. It never calls MF6. Under plant inproc_trial it runs in the parent itself.
+      !! drive, then (step 5c) the sum the channel floor noted in the pass. It never calls MF6. Under plant inproc_trial
+      !! it runs in the parent itself.
 #if defined(__INTEL_COMPILER) || defined(__INTEL_LLVM_COMPILER)
       use ifport, only : chdir          !! gfortran provides CHDIR as a GNU intrinsic
 #endif
       implicit none
       real(c_double), intent(out) :: vec(:)
-      integer :: istat, iu
+      integer :: istat, iu, n
+      real(c_double) :: u0
       sd_trial = .true.
+      !! step 5c: vec is the slots of drv_hin and one more, the unmet volume the channel floor notes in this pass
+      n = size(vec) - 1
+      u0 = 0.0_c_double
+      if (allocated(unmet_chan)) u0 = sum(unmet_chan)
       if (sd_in_solve) then
         call fpe_restore(sd_halt)               !! the engine's own floating-point halting, as in the committed pass
         istat = chdir(trim(sd_cwd0))
@@ -3243,7 +3309,8 @@
       end if
       vec(:) = 0.0_c_double
       call sd_walk (2)
-      call drive_capture_into (vec)
+      call drive_capture_into (vec(1:n))
+      if (allocated(unmet_chan)) vec(n + 1) = sum(unmet_chan) - u0
       sd_trial = .false.
       end subroutine sd_trial_body
 
@@ -3390,6 +3457,48 @@
       sd_cyc_th(:,1) = sd_hin_new(:); sd_cyc_kh(1) = kind
       sd_cyc_nh = min(sd_cyc_nh + 1, sd_cyc_hmax)
       end subroutine cycle_step_p
+
+      !! ================================================================
+      subroutine unmet_step (kind, cl)
+      !! MF6 coupling step 5c: one test of a wait (see sd_tvec). kind: the test's kind (0 a share trial, 1 a trial that
+      !! applied the volume); sd_un_new is the U of the volume trial under the test's exchange. cl: -1 the day goes on;
+      !! 0 U at or under the loop's absolute tolerance; 1 the newest p values in hand and U the least of them (a tie
+      !! counts); 2 the wait is at 2p tests; 3 the sweep cap is reached, so the next sweep would stop the run. p is the
+      !! period named at this test (2 without the key cycle_period). The test's row of mf6_sameday_unmet.out is
+      !! written here.
+      implicit none
+      integer, intent(in) :: kind
+      integer, intent(out) :: cl
+      integer :: p, i
+      real(c_double) :: least
+      p = 2
+      if (sd_cyc_per) p = max(2, min(sd_cyc_p, sd_cyc_hmax))
+      if (sd_un_lastday /= mf6_daycount) then
+        sd_un_lastday = mf6_daycount; sd_un_days = sd_un_days + 1
+      end if
+      do i = min(sd_un_n, sd_cyc_hmax - 1), 1, -1
+        sd_un_h(i + 1) = sd_un_h(i)
+      end do
+      sd_un_h(1) = sd_un_new
+      sd_un_n = sd_un_n + 1
+      sd_un_tests = sd_un_tests + 1
+      cl = -1; least = -1.0_c_double
+      if (sd_un_n >= p) least = minval(sd_un_h(1:p))
+      if (sd_un_new <= sd_tol_abs) then
+        cl = 0
+      else if (sd_un_n >= p .and. sd_un_new <= least) then
+        cl = 1
+      else if (sd_un_n >= 2 * p) then
+        cl = 2
+      else if (sd_d_sweeps >= sd_cap) then
+        cl = 3
+      end if
+      if (cl >= 0) sd_un_close(cl) = sd_un_close(cl) + 1
+      if (sd_un_iu /= 0) then
+        write (sd_un_iu,'(i0,3(1x,i0),2(1x,es16.8),1x,i0)') mf6_daycount, sd_d_sweeps, kind, p, sd_un_new, least, cl
+        flush (sd_un_iu)
+      end if
+      end subroutine unmet_step
 
       !! ================================================================
       subroutine cycle_row (dmax, gmax)

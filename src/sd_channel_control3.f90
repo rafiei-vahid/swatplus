@@ -33,6 +33,8 @@
       integer :: isd_db !              |
       integer :: ipest !              |
       integer :: isalt !              |salt ion counter (rtb salt)
+      real :: mf6_gw_pf                   !kg/d  |Q1158g: MF6's groundwater PFAS into this channel today
+      integer :: mf6_gw_ipf               !none  |Q1158g: its PFAS compound (0 = none)
       real :: tw_reported                 !degC |Q380: ch_temp's outflow temperature, preserved across the two struct copies
       real :: ebtm_m !m             |erosion of bottom of channel
       real :: ebank_m !m             |meander cut on one side
@@ -59,6 +61,8 @@
       integer :: iwallo !              |variable to pass to wallo_control
       
       ich = isdch
+      mf6_gw_pf = 0.
+      mf6_gw_ipf = 0
       isd_db = sd_dat(ich)%hyd
       iwst = ob(icmd)%wst
       
@@ -155,11 +159,15 @@
         end if
         ht1%flo = ht1%flo + aqu_inflo          !! +ve adds baseflow, -ve seepage
         if (ht1%flo < 0.) ht1%flo = 0.
-        !! groundwater PFAS discharge (kg/day) from MF6 GWT into the channel
+        !! groundwater PFAS discharge (kg/day) from MF6 GWT into the channel. Q1158g: read here, ADDED below with the point
+        !! sources: hcs1 is set to the inflow again before routing ("set constituents (rtb salt)"), which erased an add made
+        !! here in every coupled run from 2026-06-25 (FINDING-UPLEG-PFAS-NEVER-ENTERS-THE-CHANNEL.md).
         if (mf6_pfas_disch_active() .and. npfas > 0 .and. cs_db%num_tot > 0) then
           ipf = mf6_pfas_compound()
-          if (ipf >= 1 .and. ipf <= npfas) &
-            hcs1%pfas(ipf) = hcs1%pfas(ipf) + real(mf6_channel_pfas(int(ob(icmd)%gis_id)))
+          if (ipf >= 1 .and. ipf <= npfas) then
+            mf6_gw_ipf = ipf
+            mf6_gw_pf = real(mf6_channel_pfas(int(ob(icmd)%gis_id)))
+          end if
         end if
       !! if connected to aquifer - add flow (native; skipped when MF6 active)
       else if (sd_ch(ich)%aqu_link > 0) then
@@ -235,6 +243,10 @@
             hcs1%pfas(ipf) = hcs1%pfas(ipf) + pfas_src_load(jrch, ipf)
             pfdiag_src = pfdiag_src + pfas_src_load(jrch, ipf)
           end do
+        end if
+        !! Q1158g: MF6's groundwater PFAS of this channel, read above, enters with the channel's other inflow
+        if (mf6_gw_ipf >= 1) then
+          hcs1%pfas(mf6_gw_ipf) = hcs1%pfas(mf6_gw_ipf) + mf6_gw_pf
         end if
         call pfas_cha
         obcs(icmd)%hd(1)%pfas = hcs2%pfas

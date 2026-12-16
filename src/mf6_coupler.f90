@@ -348,7 +348,8 @@
       character(len=256) :: gwtx_addr = "PFAS/X"
       character(len=256) :: igwf_addr = "MODFLOW_SFR/SFR_0/IGWFNODE"
       real(c_double) :: pfas_disch_cum = 0.0_c_double   !! cumulative kg discharged
-      real(c_double) :: pdis_last = 0.0_c_double        !! Q1158g: the last day's pull (kg), which no day of the run reads
+      real(c_double) :: pdis_last = 0.0_c_double        !! Q1158g: the last day's pull (kg); read by a SWAT+ day only when
+                                                       !! SWAT+ runs a day past MF6's last (q6's fixture: 91 against 90)
       real(c_double) :: pfas_entered_cum = 0.0_c_double !! Q1158g: groundwater PFAS added to SWAT+ channels (kg)
 
       !! ---- drain return route (MF6-DRAIN-WATER-RETURNS-TO-SWAT) ----------------------------------------------------
@@ -1658,9 +1659,9 @@
         "   PFAS loaded to aquifer    = ", pfas_src_cum, " ug"
       if (pdis_ready) write (*,'(a,es12.4,a)') &
         "   PFAS discharged to stream = ", pfas_disch_cum, " kg"
-      if (pdis_ready) write (*,'(a,es16.8,a,es16.8,a)') &
-        "   PFAS groundwater into SWAT+ channels ", pfas_entered_cum, " kg; pulled less the last day's pull ", &
-        pfas_disch_cum - pdis_last, " kg (Q1158g)"
+      if (pdis_ready) write (*,'(a,es16.8,a,es16.8,a,es16.8,a)') &
+        "   PFAS groundwater into SWAT+ channels ", pfas_entered_cum, " kg; pulled ", pfas_disch_cum, &
+        " kg, of which the last day's pull ", pdis_last, " kg (Q1158g)"
       if (drn_ready) then
         !! drain return: the last year's rows (each receiver's pending is its pull of the last coupled day), then the run's sums
         if (drn_year >= 0) call drain_year_print(.true.)

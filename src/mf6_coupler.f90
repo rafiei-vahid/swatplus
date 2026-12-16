@@ -289,6 +289,7 @@
       real(c_double), allocatable :: sd_pm_new(:), sd_pm_push(:), sd_pm_keep(:)
       real(c_double), allocatable :: sd_tv(:)            !! a trial's return: volumes (1:n), then PFAS kg (n+1:2n)
       real(c_double) :: sd_cum_commit_pm = 0.0_c_double  !! Q1158c: PFAS of the committed phase 2's captures, summed
+      real(c_double) :: sd_cum_gap_pm = 0.0_c_double     !! Q1158f: newest trial's PFAS less the last in-loop push, summed
       real(c_double), allocatable :: sd_pchan_new(:)      !! Q1158e: the up leg's pull at the commit, held to the day's close
       logical :: sd_pchan_due = .false.                   !! Q1158e: sd_pchan_new waits to become pfas_chan
       integer :: sd_d_nconf = 0          !! confirming trials that did not pass this day
@@ -1616,6 +1617,8 @@
             dpf_cum_swat - dpf_cum_set - dpf_cum_dry - dpf_cum_aqu - dpf_cum_scale, " kg"
           if (sd_on) write (*,'(a,es16.8,a)') "   SFR drive PFAS: same-day committed phase 2 carried ", sd_cum_commit_pm, &
             " kg (Q1158c: against SWAT+ channel inflow above, the mass of the pushed trials)"
+          if (sd_on) write (*,'(a,es16.8,a)') "   SFR drive PFAS: same-day newest trial less the last in-loop push ", &
+            sd_cum_gap_pm, " kg (Q1158f: given to SFT at the commit; before Q1158f SFT did not get it)"
           if (dpf_iu /= 0) close (dpf_iu)
         end if
       end if
@@ -3180,6 +3183,15 @@
         ios = p_finalize_solve(one)
         if (ios /= 0) call coupler_fatal("same-day: MF6 finalize_solve failed for solution 1")
         sd_d_it(1) = sd_d_sweeps; sd_d_cv(1) = 1; sd_d_dmax = dmax; sd_d_gmax = gmax
+        !! Q1158f: the loop tests volumes only and ends when the newest trial's are within the tolerance of the push; the
+        !! committed phase 2 replays that newest trial. Its PFAS (sd_pm_new) is what SWAT+ carries, so it goes to SFT before
+        !! the transport solutions; the volumes stay the push MF6 solved with. Before Q1158f SFT kept the push's PFAS, a
+        !! trial earlier, and the run set 13.216 kg against 13.527 committed (q3, q4: C1 FAIL at 2.298e-2).
+        if (dpf_ready) then
+          sd_cum_gap_pm = sd_cum_gap_pm + sum(sd_pm_new(:) - sd_pm_push(:))
+          sd_pm_push(:) = sd_pm_new(:)
+          call drive_apply (sd_hin_push, sd_pm_push, .false.)
+        end if
         !! the other solutions (transport) exactly as MF6 runs them
         do k = 2, sd_nsol
           call xmi_solution (k, nit, cv)

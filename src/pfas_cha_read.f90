@@ -195,6 +195,9 @@
      &  allocate (ch_pfas_benthic_init(0:sp_ob%chandeg))
 
       if (.not. allocated(chpfas_d)) allocate (chpfas_d(0:sp_ob%chandeg))
+      if (.not. allocated(pfled_hin)) allocate (pfled_hin(0:sp_ob%chandeg, npfas), source = 0.)
+      if (.not. allocated(pfled_src)) allocate (pfled_src(0:sp_ob%chandeg, npfas), source = 0.)
+      if (.not. allocated(pfled_gw))  allocate (pfled_gw(0:sp_ob%chandeg, npfas),  source = 0.)
       if (.not. allocated(chpfas_m)) allocate (chpfas_m(0:sp_ob%chandeg))
       if (.not. allocated(chpfas_y)) allocate (chpfas_y(0:sp_ob%chandeg))
       if (.not. allocated(chpfas_a)) allocate (chpfas_a(0:sp_ob%chandeg))

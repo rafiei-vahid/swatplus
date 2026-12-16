@@ -20,7 +20,7 @@
       use water_allocation_module
       use maximum_data_module
       use pfas_module, only : npfas
-      use pfas_cha_module, only : pfas_src_load, pfdiag_src
+      use pfas_cha_module, only : pfas_src_load, pfdiag_src, pfled_hin, pfled_src, pfled_gw
       use mf6_coupler, only : mf6_baseflow_active, mf6_channel_exchange, mf6_sameday_exchange, &
                               mf6_pfas_disch_active, mf6_channel_pfas, mf6_pfas_compound, &
                               mf6_note_unmet, mf6_drain_active, mf6_drain_channel
@@ -50,6 +50,8 @@
       real :: seep_mass !kg            |salt mass in seepage water
       integer :: ipf                 !none          |PFAS compound counter
       real :: drn_inflo              !m3            |MF6 drain water given to this channel today
+      real :: mf6_gw_pf              !kg            |MF6's groundwater PFAS for this channel today (Q1158g-L ledger)
+      integer :: mf6_gw_ipf          !none          |its compound (0 = none)
       real :: salt_conc(8) = 0.       !kg            |salt concentration in channel water
       real :: cs_conc(8) = 0.         !kg            |constituent concentration in channel water
 !! initialized locals => implicit SAVE => shared across threads (see res_hydro.f90)
@@ -132,6 +134,8 @@
       if (sd_ch(ich)%msk%nsteps == 1) then
         ob(icmd)%tsin(1) = ht1%flo
       end if
+      mf6_gw_ipf = 0
+      mf6_gw_pf = 0.
             
       !! MF6 coupling: groundwater<->stream exchange supplied by MODFLOW 6
       !! (from the previous day's MF6 solve).  MF6 REPLACES the native SWAT+
@@ -165,8 +169,11 @@
         !! groundwater PFAS discharge (kg/day) from MF6 GWT into the channel
         if (mf6_pfas_disch_active() .and. npfas > 0 .and. cs_db%num_tot > 0) then
           ipf = mf6_pfas_compound()
-          if (ipf >= 1 .and. ipf <= npfas) &
-            hcs1%pfas(ipf) = hcs1%pfas(ipf) + real(mf6_channel_pfas(int(ob(icmd)%gis_id)))
+          if (ipf >= 1 .and. ipf <= npfas) then
+            mf6_gw_ipf = ipf
+            mf6_gw_pf = real(mf6_channel_pfas(int(ob(icmd)%gis_id)))
+            hcs1%pfas(ipf) = hcs1%pfas(ipf) + mf6_gw_pf
+          end if
         end if
       !! if connected to aquifer - add flow (native; skipped when MF6 active)
       else if (sd_ch(ich)%aqu_link > 0) then
@@ -250,6 +257,16 @@
       if (npfas > 0 .and. cs_db%num_tot > 0) then
         !! inject channel PFAS point sources (kg/day) into the inflow before
         !! routing (WWTP effluent, contaminated-site leachate, AFFF)
+        !! Q1158g-L: the input split as routing will see it (ledger; written by cha_pfas_output while the up leg is on)
+        if (allocated(pfled_hin)) then
+          do ipf = 1, npfas
+            pfled_hin(jrch, ipf) = hcs1%pfas(ipf)
+            pfled_src(jrch, ipf) = 0.
+            if (allocated(pfas_src_load)) pfled_src(jrch, ipf) = pfas_src_load(jrch, ipf)
+            pfled_gw(jrch, ipf) = 0.
+          end do
+          if (mf6_gw_ipf >= 1) pfled_gw(jrch, mf6_gw_ipf) = mf6_gw_pf
+        end if
         if (allocated(pfas_src_load)) then
           do ipf = 1, npfas
             hcs1%pfas(ipf) = hcs1%pfas(ipf) + pfas_src_load(jrch, ipf)

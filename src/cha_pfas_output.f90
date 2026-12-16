@@ -11,7 +11,8 @@
 !!    yearly aggregation can be added later via chpfas_m/y/a.
 !!    ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~
 
-      use pfas_cha_module, only : chpfas_d
+      use pfas_cha_module, only : chpfas_d, pfled_hin, pfled_src, pfled_gw
+      use mf6_coupler, only : mf6_pfas_disch_active
       use pfas_module, only : npfas, pfasdb, pfas_num
       use time_module
       use basin_module
@@ -24,6 +25,7 @@
       integer :: jpf
       integer :: iob
       logical, save :: opened = .false.
+      logical, save :: led_open = .false.
 
       if (npfas <= 0) return
 
@@ -66,10 +68,28 @@
      &        chpfas_d(jrch)%pfas(ipf)%benthic, chpfas_d(jrch)%pfas(ipf)%conc
           end if
         end do
+        !! Q1158g-L: the input ledger, while MF6's up leg is on: in + src + gw against tot_in (channel_pfas_day.txt)
+        if (allocated(pfled_hin) .and. mf6_pfas_disch_active()) then
+          if (.not. led_open) then
+            open (7118, file="channel_pfas_ledger_day.txt", recl = 800)
+            write (7118,1002) "jday","mon","day","yr","unit","gis_id","name","pfas", &
+     &        "in_kg","src_kg","gw_kg","tot_in_kg"
+            led_open = .true.
+          end if
+          do ipf = 1, npfas
+            jpf = pfas_num(ipf)
+            write (7118,102) time%day, time%mo, time%day_mo, time%yrc, jrch,      &
+     &        ob(iob)%gis_id, ob(iob)%name, pfasdb(jpf)%name,                     &
+     &        pfled_hin(jrch,ipf), pfled_src(jrch,ipf), pfled_gw(jrch,ipf),       &
+     &        chpfas_d(jrch)%pfas(ipf)%tot_in
+          end do
+        end if
       end if
 
 100   format (4i6,2i9,2x,a16,2x,a16,10es15.6)
 1001  format (4a6,2a9,2x,a16,2x,a16,10a15)
+102   format (4i6,2i9,2x,a16,2x,a16,4es17.8)
+1002  format (4a6,2a9,2x,a16,2x,a16,4a17)
 
       return
       end subroutine cha_pfas_output

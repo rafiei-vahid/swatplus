@@ -29,6 +29,12 @@
       real, dimension(:,:), allocatable, save :: pfas_src_load
       real, save :: pfdiag_src = 0.       !! run-cumulative point-source input (kg)
 
+      !! Q1158g-L: each channel's daily PFAS input split (kg), recorded just before the point sources and routing, and
+      !! written to channel_pfas_ledger_day.txt while the MF6 up leg is on: the inflow as it enters the routing step
+      !! (upstream channels and land), the point sources, and MF6's groundwater PFAS offered to the channel.
+      !! Read with channel_pfas_day.txt's tot_in_kg: tot_in = in + src + gw once the groundwater PFAS enters (Q1158g).
+      real, dimension(:,:), allocatable, save :: pfled_hin, pfled_src, pfled_gw
+
       !! per-PFAS in-stream routing parameters (extends pfasdb)
       type pfas_cha_db
         character(len=16) :: name = ""    !          |PFAS compound name

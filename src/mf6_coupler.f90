@@ -36,6 +36,7 @@
       public :: mf6_active, mf6_baseflow_active, mf6_channel_baseflow
       public :: mf6_pfas_disch_active, mf6_channel_pfas, mf6_pfas_compound
       public :: mf6_withhold_aquifer, mf6_note_unmet
+      public :: mf6_channel_mapped
       public :: mf6_drive_capture
       public :: mf6_sameday_two_phase, mf6_sameday_phase2, mf6_sameday_between
       public :: mf6_channel_exchange, mf6_sameday_exchange
@@ -153,6 +154,7 @@
       real(c_double), pointer :: gwf_arr(:) => null()   !! BMI ptr to SFR GWFLOW
       real(c_double), allocatable :: bf_chan(:)  !! baseflow per gis id (m3/day)
       logical :: bf_ready = .false.
+      logical, allocatable :: bf_mapped(:) !! (0:max_gis) Q1165: the channel gis has at least one SFR reach in the map
       character(len=256) :: gwf_addr = "MODFLOW_SFR/SFR_0/GWFLOW"
       real(c_double) :: bf_cum_gain = 0.0_c_double, bf_cum_loss = 0.0_c_double
       !! Q1130 M1: SWAT+ aquifer return NOT added to channels while coupled (MF6
@@ -1333,6 +1335,14 @@
       allocate (unmet_chan(0:max_gis)); unmet_chan = 0.0_c_double
       allocate (gwf_prev(n_sfr)); gwf_prev = 0.0_c_double
       bf_ready = .true.
+      !! Q1165: the channels whose exchange with the aquifer MF6's SFR computes. On these SWAT+ takes no transmission
+      !! loss (ch_rtmusk) and withholds its own aquifer return (command_object, Q1130 M1); every other channel keeps both.
+      allocate (bf_mapped(0:max_gis)); bf_mapped = .false.
+      do e = 1, n_bf
+        if (bf_reach(e) >= 0 .and. bf_reach(e) < n_sfr .and. bf_gis(e) >= 0) bf_mapped(bf_gis(e)) = .true.
+      end do
+      write (*,'(a,i0,a)') "   Q1165: ", count(bf_mapped), &
+        " SWAT+ channels have an SFR reach: no SWAT+ transmission loss there, aquifer return withheld only there"
       call mf6_carryback_setup
       write (*,'(a,i0,a,i0,a)') "   baseflow map: ", n_bf, &
         " SFR reaches -> SWAT+ channels (gis 1..", max_gis, ")"
@@ -1720,6 +1730,18 @@
           aq_withheld_ob(iobj) = aq_withheld_ob(iobj) + real(vol, c_double)
       end if
       end subroutine mf6_withhold_aquifer
+
+      !! ================================================================
+      logical function mf6_channel_mapped(gis)
+      !! Q1165: true when MF6 supplies the channel baseflow AND channel gis has an SFR reach in mf6_baseflow.map.
+      implicit none
+      integer, intent(in) :: gis
+      mf6_channel_mapped = .false.
+      if (.not. (mf6_active .and. bf_ready)) return
+      if (.not. allocated(bf_mapped)) return
+      if (gis < 0 .or. gis > max_gis) return
+      mf6_channel_mapped = bf_mapped(gis)
+      end function mf6_channel_mapped
 
       !! ================================================================
       logical function mf6_baseflow_active()

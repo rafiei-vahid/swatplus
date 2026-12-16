@@ -22,7 +22,7 @@
       use soil_module
       use recall_module
       use water_allocation_module
-      use mf6_coupler, only : mf6_baseflow_active, mf6_withhold_aquifer
+      use mf6_coupler, only : mf6_baseflow_active, mf6_withhold_aquifer, mf6_channel_mapped
       implicit none
       
       external :: aqu_1d_control, aqu_cs_output, aqu_pesticide_output, aqu_salt_output, aquifer_output, &
@@ -120,7 +120,9 @@
           !! aquifer return at channels: MF6 receives the same HRU percolation as recharge
           !! (mf6_coupler push_recharge), so an aquifer hydrograph added here would be a
           !! second copy of groundwater MF6 already discharges through SFR.
+          !! Q1165 (Q1168's ruling): only at a channel MF6 serves; a channel with no SFR reach keeps its aquifer return.
           mf6_repl = mf6_baseflow_active() .and. (ob(icmd)%typ == "chandeg" .or. ob(icmd)%typ == "cha")
+          if (mf6_repl) mf6_repl = mf6_channel_mapped(int(ob(icmd)%gis_id))
           do in = 1, ob(icmd)%rcv_tot
             iob = ob(icmd)%obj_in(in)
             ihyd = ob(icmd)%ihtyp_in(in)

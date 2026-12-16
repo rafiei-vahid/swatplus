@@ -21,6 +21,7 @@
       use reservoir_data_module
       use water_body_module
       use conditional_module
+      use mf6_coupler, only : mf6_channel_mapped
       
       implicit none
       
@@ -203,7 +204,8 @@
       
       !! compute water balance - evap and seep
       !! calculate transmission losses (seepage)
-      if (ch_stor(jrch)%flo > 1.e-6) then
+      !! Q1165: none on a channel whose aquifer exchange MF6's SFR computes (SFR's leakage carries that loss)
+      if (ch_stor(jrch)%flo > 1.e-6 .and. .not. mf6_channel_mapped(int(ob(icmd)%gis_id))) then
         !! mm/hr * km * m * 24. = m3
         trans_loss = sd_ch(jrch)%chk * sd_ch(jrch)%chl * rcurv%wet_perim * 24.
         trans_loss = sd_ch(jrch)%chk * sd_ch(jrch)%chl * sd_ch(jrch)%chw * 24.

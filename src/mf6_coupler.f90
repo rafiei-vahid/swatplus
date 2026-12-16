@@ -321,6 +321,7 @@
       integer :: n_leach = 0        !! number of HRU->SRC-cell leaching links
       integer :: n_src = 0          !! number of SRC cells (BOUND size)
       integer :: pfas_k = 1         !! which simulated PFAS compound (PFOS) feeds GWT
+      logical :: swat_pfas_on = .true.   !! Q1158b: mf6.con line 6 = 0 turns SWAT+'s PFAS into MF6 OFF (drive and leaching)
       integer, allocatable :: leach_src(:)  !! 0-based SRC cell index per link
       integer, allocatable :: leach_hru(:)  !! SWAT+ HRU id per link
       real,    allocatable :: leach_ov(:)   !! overlap area (ha) per link
@@ -380,7 +381,7 @@
       use ifport, only : chdir          !! gfortran provides CHDIR as a GNU intrinsic
 #endif
       implicit none
-      integer :: iu, istat, ios
+      integer :: iu, istat, ios, k_on
       logical :: have_con
       logical :: halt_save(5)
       character(len=256) :: cwd0
@@ -406,6 +407,17 @@
       tmp = ""
       call read_setting(iu, tmp)
       if (len_trim(tmp) > 0) mf6_lib = tmp
+      !! line 6 (optional, Q1158b): 1 = SWAT+'s PFAS enters MF6 (the default), 0 = OFF on both down legs: the SFT drive sets
+      !! every CONCIFLW/CONCROFF to 0 and the M4b leaching source loads nothing. The water, the compound index and the
+      !! groundwater-to-channel leg (pull_pfas_discharge, mf6_pfas_compound) are unchanged.
+      tmp = ""
+      call read_setting(iu, tmp)
+      if (len_trim(tmp) > 0) then
+        read (tmp,*,iostat=ios) k_on
+        if (ios /= 0 .or. (k_on /= 0 .and. k_on /= 1)) &
+          call coupler_fatal("mf6.con line 6 (SWAT+ PFAS into MF6) must be 0 or 1: "//trim(tmp))
+        swat_pfas_on = (k_on == 1)
+      end if
       close (iu)
       if (gwf_cadence < 1) gwf_cadence = 1
       if (gwt_cadence < 1) gwt_cadence = gwf_cadence
@@ -775,6 +787,7 @@
       real(c_double) :: dsum, mass
       nhru = sp_ob%hru
       src_arr(:) = 0.0_c_double
+      if (.not. swat_pfas_on) return                     !! Q1158b: SWAT+ PFAS off: the leaching source loads nothing
       if (pfas_k < 1 .or. pfas_k > npfas) return
       do e = 1, n_leach
         h = leach_hru(e)
@@ -1873,6 +1886,7 @@
       implicit none
       integer, intent(in) :: iob, in
       inflow_pfas_kg = 0.0_c_double
+      if (.not. swat_pfas_on) return                     !! Q1158b: SWAT+ PFAS off: every inflow carries 0 kg into SFT
       if (.not. allocated(obcs)) return
       if (iob > size(obcs)) return
       if (.not. allocated(obcs(iob)%hcsin_d)) return
@@ -2240,6 +2254,7 @@
       dpf_ready = .true.
       write (*,'(a,i0,a,i0,a,a)') "   SFR drive PFAS: ON, compound ", pfas_k, " of the ", npfas, &
         " SWAT+ simulates sets SFT CONCIFLW/CONCROFF on the driven reaches of ", trim(sft_path)
+      if (.not. swat_pfas_on) write (*,'(a)') "   SFR drive PFAS: SWAT+ PFAS OFF (mf6.con line 6 = 0), so every concentration set is 0"
       if (pfas_k > npfas) write (*,'(a)') "   SFR drive PFAS: SWAT+ simulates no such compound, so every concentration set is 0"
       end subroutine drive_pfas_setup
 

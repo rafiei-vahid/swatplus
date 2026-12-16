@@ -35,7 +35,7 @@
       private
       public :: mf6_coupler_init, mf6_coupler_step, mf6_coupler_finalize
       public :: mf6_active, mf6_baseflow_active, mf6_channel_baseflow
-      public :: mf6_pfas_disch_active, mf6_channel_pfas, mf6_pfas_compound
+      public :: mf6_pfas_disch_active, mf6_channel_pfas, mf6_pfas_compound, mf6_note_pfas_entered
 
       logical :: mf6_active = .false.    !! set .true. once MF6 is initialized
       character(len=256) :: mf6_ws = "." !! MF6 workspace (relative to TxtInOut)
@@ -145,6 +145,9 @@
       character(len=256) :: gwtx_addr = "PFAS/X"
       character(len=256) :: igwf_addr = "MODFLOW_SFR/SFR_0/IGWFNODE"
       real(c_double) :: pfas_disch_cum = 0.0_c_double   !! cumulative kg discharged
+      real(c_double) :: pdis_last = 0.0_c_double        !! Q1158g: the last day's pull (kg); read by a SWAT+ day only when
+                                                       !! SWAT+ runs a day past MF6's last
+      real(c_double) :: pfas_entered_cum = 0.0_c_double !! Q1158g: groundwater PFAS added to SWAT+ channels (kg)
 
       contains
 
@@ -502,7 +505,17 @@
       do e = 0, max_gis
         pfas_disch_cum = pfas_disch_cum + pfas_chan(e)
       end do
+      pdis_last = sum(pfas_chan)
       end subroutine pull_pfas_discharge
+
+      !! ================================================================
+      subroutine mf6_note_pfas_entered (kg)
+      !! Q1158g: the channel adds MF6's groundwater PFAS to its inflow before routing; the run's sum is printed against the
+      !! pulls (sd_channel_control3).
+      real, intent(in) :: kg
+      !$omp atomic
+      pfas_entered_cum = pfas_entered_cum + real(kg, c_double)
+      end subroutine mf6_note_pfas_entered
 
       !! ================================================================
       subroutine mf6_baseflow_setup
@@ -602,6 +615,9 @@
         "   PFAS loaded to aquifer    = ", pfas_src_cum, " ug"
       if (pdis_ready) write (*,'(a,es12.4,a)') &
         "   PFAS discharged to stream = ", pfas_disch_cum, " kg"
+      if (pdis_ready) write (*,'(a,es16.8,a,es16.8,a,es16.8,a)') &
+        "   PFAS groundwater into SWAT+ channels ", pfas_entered_cum, " kg; pulled ", pfas_disch_cum, &
+        " kg, of which the last day's pull ", pdis_last, " kg (Q1158g)"
       mf6_active = .false.
       end subroutine mf6_coupler_finalize
 

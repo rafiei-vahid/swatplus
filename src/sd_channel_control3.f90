@@ -22,7 +22,7 @@
       use pfas_module, only : npfas
       use pfas_cha_module, only : pfas_src_load, pfdiag_src
       use mf6_coupler, only : mf6_baseflow_active, mf6_channel_baseflow, &
-                              mf6_pfas_disch_active, mf6_channel_pfas, mf6_pfas_compound
+                              mf6_pfas_disch_active, mf6_channel_pfas, mf6_pfas_compound, mf6_note_pfas_entered
 
       implicit none
 
@@ -247,6 +247,7 @@
         !! Q1158g: MF6's groundwater PFAS of this channel, read above, enters with the channel's other inflow
         if (mf6_gw_ipf >= 1) then
           hcs1%pfas(mf6_gw_ipf) = hcs1%pfas(mf6_gw_ipf) + mf6_gw_pf
+          call mf6_note_pfas_entered (mf6_gw_pf)
         end if
         call pfas_cha
         obcs(icmd)%hd(1)%pfas = hcs2%pfas

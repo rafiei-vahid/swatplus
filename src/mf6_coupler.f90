@@ -289,6 +289,8 @@
       real(c_double), allocatable :: sd_pm_new(:), sd_pm_push(:), sd_pm_keep(:)
       real(c_double), allocatable :: sd_tv(:)            !! a trial's return: volumes (1:n), then PFAS kg (n+1:2n)
       real(c_double) :: sd_cum_commit_pm = 0.0_c_double  !! Q1158c: PFAS of the committed phase 2's captures, summed
+      real(c_double), allocatable :: sd_pchan_new(:)      !! Q1158e: the up leg's pull at the commit, held to the day's close
+      logical :: sd_pchan_due = .false.                   !! Q1158e: sd_pchan_new waits to become pfas_chan
       integer :: sd_d_nconf = 0          !! confirming trials that did not pass this day
       integer, parameter :: sd_conf_max = 5
       integer :: sd_tr_iu = 0, sd_tr_rows = 0            !! mf6_sameday_trace.out and its rows so far
@@ -3210,7 +3212,17 @@
         !! drain return: pulled here, given tomorrow as in the lagged mode; the drain is not part of the same-day loop
         if (drn_ready) call pull_drain(tnow - tprev)
         if (trim(sd_plant) == "replay_prev") bf_chan(:) = sd_bf_old(:)   !! planted (row I4): the next-to-last trial's exchange
-        if (pdis_ready) call pull_pfas_discharge
+        !! Q1158e: the up leg's groundwater PFAS of this day's transport solve is pulled here and given tomorrow, as in the
+        !! daily mode (mf6_channel_pfas: "from the previous day's MF6 solve") and as the drain is. The trials that priced the
+        !! push to SFT ran on the value pfas_chan holds now; the committed phase 2 runs on the same, so the PFAS it carries is
+        !! the PFAS pushed (row C1). Pulled into pfas_chan at once, the committed pass carried 13.527 kg against 13.216 pushed.
+        if (pdis_ready) then
+          if (.not. allocated(sd_pchan_new)) allocate (sd_pchan_new(0:max_gis))
+          sd_pchan_new(:) = pfas_chan(:)              !! the value the trials and the committed pass use (yesterday's solve)
+          call pull_pfas_discharge                    !! today's, into pfas_chan (and its cumulative total)
+          call swap_pchan                             !! pfas_chan back to the trials' value; today's held in sd_pchan_new
+          sd_pchan_due = .true.
+        end if
         clk_days = clk_days + 1
         clk_maxsub = max(clk_maxsub, 1)
         if (clk_iu /= 0) then
@@ -3224,6 +3236,15 @@
       end subroutine sameday_solve
 
       !! ================================================================
+      subroutine swap_pchan
+      !! Q1158e: exchange pfas_chan and sd_pchan_new (the trials' value back in pfas_chan; the day's pull held)
+      implicit none
+      real(c_double), allocatable :: t(:)
+      t = pfas_chan
+      pfas_chan(:) = sd_pchan_new(:)
+      sd_pchan_new(:) = t(:)
+      end subroutine swap_pchan
+
       subroutine sameday_close_day
       !! Q1167: after command on a same-day day. Row I4: the inflows of the committed phase 2 against the last trial's, value
       !! by value. The floor's rows of this day are written here, labelled with the day the floor acted; MF6 takes them back
@@ -3236,6 +3257,10 @@
         sd_d_nval = size(drv_hin)
         sd_d_ndiff = count(drv_hin(:) /= sd_hin_new(:))
         if (dpf_ready) sd_cum_commit_pm = sd_cum_commit_pm + sum(drv_pm(:))   !! Q1158c: the committed phase 2's PFAS
+        if (sd_pchan_due) then                        !! Q1158e: today's groundwater PFAS reaches the channels tomorrow
+          pfas_chan(:) = sd_pchan_new(:)
+          sd_pchan_due = .false.
+        end if
         if (cb_iu /= 0) then
           do g = 0, max_gis
             if (unmet_chan(g) > 0.0_c_double) write (cb_iu,'(i0,1x,i0,1x,es16.8)') mf6_daycount, g, unmet_chan(g)

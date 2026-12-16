@@ -283,6 +283,12 @@
       logical :: sd_share_now = .false.  !! the trial being run applies the share rule (set by the parent before the fork)
       logical :: sd_d_plain = .false.    !! this day's trials apply the volume (the key, or sd_conf_max failed confirmations)
       real(c_double), allocatable :: sd_hin_keep(:)      !! a share trial's inflows, kept across its confirming trial
+      !! Q1158c: the PFAS (kg) each trial's inflows carried, slot by slot, kept and pushed by the same rule as the volumes.
+      !! Before Q1158c a trial child returned only its volumes, so the parent priced them at the PFAS of ITS OWN last
+      !! capture, the committed pass of the day before (FINDING-SAMEDAY-PFAS-MASS.md: 5,010 kg set where SWAT+ gave 13.2).
+      real(c_double), allocatable :: sd_pm_new(:), sd_pm_push(:), sd_pm_keep(:)
+      real(c_double), allocatable :: sd_tv(:)            !! a trial's return: volumes (1:n), then PFAS kg (n+1:2n)
+      real(c_double) :: sd_cum_commit_pm = 0.0_c_double  !! Q1158c: PFAS of the committed phase 2's captures, summed
       integer :: sd_d_nconf = 0          !! confirming trials that did not pass this day
       integer, parameter :: sd_conf_max = 5
       integer :: sd_tr_iu = 0, sd_tr_rows = 0            !! mf6_sameday_trace.out and its rows so far
@@ -1604,6 +1610,8 @@
           write (*,'(a,es16.8,a,es16.8,a,es16.8,a)') "   SFR drive PFAS: aquifer inflow (withheld) ", dpf_cum_aqu, &
             " kg; same-day volume scale ", dpf_cum_scale, " kg; residual ", &
             dpf_cum_swat - dpf_cum_set - dpf_cum_dry - dpf_cum_aqu - dpf_cum_scale, " kg"
+          if (sd_on) write (*,'(a,es16.8,a)') "   SFR drive PFAS: same-day committed phase 2 carried ", sd_cum_commit_pm, &
+            " kg (Q1158c: against SWAT+ channel inflow above, the mass of the pushed trials)"
           if (dpf_iu /= 0) close (dpf_iu)
         end if
       end if
@@ -2904,6 +2912,8 @@
 
       allocate (sd_hin_new(size(drv_hin)), sd_hin_push(size(drv_hin)), sd_hin_keep(size(drv_hin)))
       sd_hin_new = 0.0_c_double; sd_hin_push = 0.0_c_double; sd_hin_keep = 0.0_c_double
+      allocate (sd_pm_new(size(drv_hin)), sd_pm_push(size(drv_hin)), sd_pm_keep(size(drv_hin)), sd_tv(2 * size(drv_hin)))
+      sd_pm_new = 0.0_c_double; sd_pm_push = 0.0_c_double; sd_pm_keep = 0.0_c_double; sd_tv = 0.0_c_double
       allocate (sd_bf_old(0:max_gis)); sd_bf_old = 0.0_c_double
       allocate (sd_gain(0:max_gis), sd_loss(0:max_gis), sd_supply(0:max_gis), sd_share(0:max_gis), sd_shared(0:max_gis))
       sd_gain = 0.0_c_double; sd_loss = 0.0_c_double; sd_supply = 0.0_c_double; sd_share = 1.0_c_double
@@ -3095,7 +3105,7 @@
                 !! rules differ by the part of the tolerance the share trial left, summed down a chain, and that part
                 !! falls as the loop goes on. After sd_conf_max such trials in a day the day's remaining trials apply
                 !! the volume, and the last of them is pushed
-                sd_hin_keep(:) = sd_hin_new(:)
+                sd_hin_keep(:) = sd_hin_new(:); sd_pm_keep(:) = sd_pm_new(:)
                 call run_trial (mf6_daycount)
                 call inflow_change (sd_hin_new, sd_hin_push, dmax, gmax, within)
                 call sweep_record (int(conv), meanpush, 2, dmax, gmax)
@@ -3104,7 +3114,7 @@
                 if (sd_d_nconf >= sd_conf_max) then
                   sd_d_plain = .true.
                 else
-                  sd_hin_new(:) = sd_hin_keep(:)
+                  sd_hin_new(:) = sd_hin_keep(:); sd_pm_new(:) = sd_pm_keep(:)
                   call inflow_change (sd_hin_new, sd_hin_push, dmax, gmax, within)
                 end if
               end if
@@ -3128,12 +3138,13 @@
               !! a day not closed in the longest chain's length: from here the push is the mean of the newest trial and
               !! the inflows MF6 last used (under-relaxation by one half). The loop's test is the same either way.
               sd_hin_push(:) = 0.5_c_double * (sd_hin_new(:) + sd_hin_push(:))
+              sd_pm_push(:) = 0.5_c_double * (sd_pm_new(:) + sd_pm_push(:))   !! Q1158c: the mass by the volume's rule
               sd_d_mean = 1; meanpush = 1
             else
-              sd_hin_push(:) = sd_hin_new(:)
+              sd_hin_push(:) = sd_hin_new(:); sd_pm_push(:) = sd_pm_new(:)
               meanpush = 0
             end if
-            call drive_apply (sd_hin_push, .false.)
+            call drive_apply (sd_hin_push, sd_pm_push, .false.)
             sd_d_fed = sd_d_fed + 1
           end if
           sd_d_sweeps = sd_d_sweeps + 1
@@ -3182,7 +3193,7 @@
         if (tnow < tday - 1.0e-6_c_double) call clock_stop(tprev, tnow, tday, 1, &
           "same-day: MF6 took a time step shorter than the coupled day (NSTP above 1 and ATS are refused)")
         !! commit: the day's drive record is of the inflows MF6 used; the exchange is SFR's of this day
-        call drive_apply (sd_hin_push, .true.)
+        call drive_apply (sd_hin_push, sd_pm_push, .true.)
         call pull_baseflow
         !! drain return: pulled here, given tomorrow as in the lagged mode; the drain is not part of the same-day loop
         if (drn_ready) call pull_drain(tnow - tprev)
@@ -3212,6 +3223,7 @@
           "same-day: no inflow capture after phase 2 of this coupled day (mf6_drive_capture must run in command)")
         sd_d_nval = size(drv_hin)
         sd_d_ndiff = count(drv_hin(:) /= sd_hin_new(:))
+        if (dpf_ready) sd_cum_commit_pm = sd_cum_commit_pm + sum(drv_pm(:))   !! Q1158c: the committed phase 2's PFAS
         if (cb_iu /= 0) then
           do g = 0, max_gis
             if (unmet_chan(g) > 0.0_c_double) write (cb_iu,'(i0,1x,i0,1x,es16.8)') mf6_daycount, g, unmet_chan(g)
@@ -3235,11 +3247,13 @@
       character(len=200) :: why
       character(len=300) :: msg
       sd_d_trials = sd_d_trials + 1
-      call trial_run (sd_trial_body, sd_hin_new, sd_wait, trim(sd_plant) == "inproc_trial", ok, why)
+      call trial_run (sd_trial_body, sd_tv, sd_wait, trim(sd_plant) == "inproc_trial", ok, why)
       if (.not. ok) then
         write (msg,'(a,i0,a,i0,a,a)') "same-day: coupled day ", day, ", trial ", sd_d_trials, ": ", trim(why)
         call coupler_fatal(trim(msg))
       end if
+      sd_hin_new(:) = sd_tv(1:size(sd_hin_new))                          !! Q1158c: volumes, then the PFAS they carried
+      sd_pm_new(:) = sd_tv(size(sd_hin_new) + 1:)
       end subroutine run_trial
 
       !! ================================================================
@@ -3268,7 +3282,8 @@
       end if
       vec(:) = 0.0_c_double
       call sd_walk (2)
-      call drive_capture_into (vec)
+      call drive_capture_into (vec(1:size(drv_hin)))
+      if (dpf_ready) vec(size(drv_hin) + 1:) = drv_pm(:)    !! Q1158c: the PFAS of the same capture, back with its volumes
       sd_trial = .false.
       end subroutine sd_trial_body
 
@@ -3375,13 +3390,19 @@
       end subroutine sweep_record
 
       !! ================================================================
-      subroutine drive_apply (v, record)
+      subroutine drive_apply (v, pm, record)
       !! Q1167: set SFR's INFLOW and RUNOFF from the inflows in v by the Q1137 drive. record = .false. inside the loop;
       !! .true. once, at the day's commit, for the inflows MF6 used (mf6_drive.out and the drive's totals).
+      !! Q1158c: pm is the PFAS (kg) those inflows carried, slot by slot; it becomes the capture push_drive prices from,
+      !! so the mass pushed is pm itself (q / pq is 1) and the ledger's SCALE term is 0 by construction.
       implicit none
-      real(c_double), intent(in) :: v(:)
+      real(c_double), intent(in) :: v(:), pm(:)
       logical, intent(in) :: record
       drv_hin(:) = v(:)
+      if (dpf_ready) then
+        drv_pm(:) = pm(:)
+        drv_pq(:) = v(:)
+      end if
       drv_capday = mf6_daycount
       drv_record = record
       call push_drive(.true.)

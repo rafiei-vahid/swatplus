@@ -5,9 +5,10 @@
       !!  Design (see vadose-zone-coupling-gap memory + paper plan):
       !!    - GWF (flow) is stepped DAILY in lockstep with the SWAT+ day loop
       !!      (water table / recharge / baseflow are fast and matter daily).
-      !!    - GWT (PFAS transport) is advanced at a coarser (monthly) cadence
-      !!      because the plume moves slowly -- the classic MODFLOW->MT3D/RT3D
-      !!      flow-then-transport split (Bailey's SWAT-MODFLOW-NWT-RT3D).
+      !!    - GWT (PFAS transport), when the simulation holds a GWT model, is
+      !!      solved in the SAME daily MF6 step as flow (do_time_step solves
+      !!      every model of mfsim.nam). There is no coarser transport cadence:
+      !!      gwt_cadence below is read and printed and steps nothing.
       !!
       !!  Activation: presence of "mf6.con" in the SWAT+ TxtInOut.  This keeps
       !!  the engine backward compatible (bsn_cc is read as one record, so a
@@ -16,7 +17,7 @@
       !!  mf6.con format (free, '!' comments ignored):
       !!    line 1: workspace        relative dir holding mfsim.nam (e.g. ./mf6)
       !!    line 2: gwf_cadence      flow step interval, days     (default 1)
-      !!    line 3: gwt_cadence      transport step interval, days(default 30)
+      !!    line 3: gwt_cadence      read and printed only; steps nothing
       !!    line 4: lib path         libmf6.so (default below)    (optional)
       !!
       !!  IMPORTANT -- why dlopen() and not link-time -lmf6:
@@ -46,7 +47,7 @@
       character(len=256) :: mf6_ws = "." !! MF6 workspace (relative to TxtInOut)
       character(len=512) :: mf6_lib = "/data/SWATGenXApp/codes/bin/libmf6.so"
       integer :: gwf_cadence = 1         !! flow step interval (days)
-      integer :: gwt_cadence = 30        !! transport step interval (days)
+      integer :: gwt_cadence = 30        !! read and printed only: transport steps with flow
       integer :: mf6_daycount = 0        !! engine days since coupling start
       real(c_double) :: mf6_tend = 0.0_c_double  !! MF6 end time (days)
 

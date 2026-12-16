@@ -220,6 +220,23 @@
       logical :: drv_record = .true.                     !! Q1167: .false. while the same-day loop pushes a trial's inflows
       logical :: cb_record = .true.                      !! Q1167: .false. in same-day mode, where the day's floor rows are written at day end
 
+      !! ---- Q1158: the driven water carries SWAT+'s own PFAS into SFT ----
+      !! Without this, SFT's CONCIFLW and CONCROFF stay 0 (pfas.sft has no PERIOD block; gwt-sft.f90:614-615), so every cubic
+      !! metre the drive injects enters stream transport clean. Each day the capture keeps, beside each inflow's volume, its PFAS
+      !! mass (compound pfas_k, kg, obcs%hcsin_d); push_drive splits that mass exactly as it splits the water, and sets each reach's
+      !! concentration = mass / volume in GWT's unit (ng/L = ug/m3, so kg * 1e9 / m3; push_pfas_src uses the same unit). Mass that
+      !! arrives with no water cannot be carried by a concentration: it is counted as DRY, never dropped silently.
+      logical :: dpf_ready = .false.                     !! SFT bound beside the drive
+      character(len=256) :: sft_path = "PFAS/SFT_0"
+      real(c_double), pointer :: sft_ciflw(:) => null(), sft_croff(:) => null()   !! SFT CONCIFLW, CONCROFF (ng/L), per SFR reach
+      real(c_double), allocatable :: drv_pm(:)           !! the day's PFAS per inflow source (kg), the slots of drv_hin
+      real(c_double), allocatable :: drv_pq(:)           !! the volume (m3) captured with that mass, the slots of drv_hin
+      real(c_double), allocatable :: dpf_min(:), dpf_mro(:)        !! (1:n_sfr) PFAS mass set as INFLOW / RUNOFF (kg)
+      real(c_double), allocatable :: ciflw_day(:), croff_day(:)    !! (1:n_sfr) the day's concentrations, re-applied at sub-steps
+      integer :: dpf_iu = 0                              !! mf6_drive_pfas.out (day, kg); NEWUNIT is NEGATIVE, 0 = not open
+      real(c_double) :: dpf_cum_swat = 0.0_c_double, dpf_cum_set = 0.0_c_double, dpf_cum_dry = 0.0_c_double
+      real(c_double) :: dpf_cum_aqu = 0.0_c_double, dpf_cum_scale = 0.0_c_double
+
       !! ---- Q1167 (TWO-WAY-SAME-DAY): SFR's exchange of day d is applied to the SWAT+ channels on day d ----
       !! On exactly when mf6_sameday.con is present (beside mf6_drive.map and mf6_baseflow.map); without it every line below is
       !! skipped and MF6 is stepped by do_time_step as before. With it MF6 is stepped by prepare_solve / solve / finalize_solve.
@@ -1567,6 +1584,15 @@
         write (*,'(a,es16.8,a,i0,a,i0)') "   SFR drive: two-exit splits moved ", drv_cum_moved, &
           " m3 away from the length split; length fallback pair-days ", drv_fallback, "; days with SFR RAIN /= 0 ", drv_raindays
         if (drv_iu /= 0) close (drv_iu)
+        if (dpf_ready) then
+          !! Q1158: each total checks against mf6_drive_pfas.out
+          write (*,'(a,es16.8,a,es16.8,a,es16.8,a)') "   SFR drive PFAS: SWAT+ channel inflow ", dpf_cum_swat, &
+            " kg; set in SFT ", dpf_cum_set, " kg; dry (mass with no water) ", dpf_cum_dry, " kg"
+          write (*,'(a,es16.8,a,es16.8,a,es16.8,a)') "   SFR drive PFAS: aquifer inflow (withheld) ", dpf_cum_aqu, &
+            " kg; same-day volume scale ", dpf_cum_scale, " kg; residual ", &
+            dpf_cum_swat - dpf_cum_set - dpf_cum_dry - dpf_cum_aqu - dpf_cum_scale, " kg"
+          if (dpf_iu /= 0) close (dpf_iu)
+        end if
       end if
       if (sd_on) then
         !! Q1167: each total checks against mf6_sameday.out
@@ -1824,15 +1850,37 @@
       use hydrograph_module, only : ob
       implicit none
       real(c_double), intent(inout) :: v(:)
-      integer :: k, g, iob, in
+      integer :: k, g, iob, in, s
       do k = 1, n_order
         g = drv_order(k); iob = gis_ob(g)
         if (iob == 0) cycle
         do in = 1, ob(iob)%rcv_tot
-          v(drv_inptr(g) + in - 1) = real(ob(iob)%hin_d(in)%flo, c_double)
+          s = drv_inptr(g) + in - 1
+          v(s) = real(ob(iob)%hin_d(in)%flo, c_double)
+          if (dpf_ready) then                          !! Q1158: the PFAS of the same inflow, kept with the volume it came in
+            drv_pm(s) = inflow_pfas_kg(iob, in)
+            drv_pq(s) = v(s)
+          end if
         end do
       end do
       end subroutine drive_capture_into
+
+      !! ================================================================
+      real(c_double) function inflow_pfas_kg (iob, in)
+      !! Q1158: compound pfas_k's mass (kg) in inflow hydrograph in of object iob, as command_object stored it for the day
+      !! (obcs%hcsin_d, which hydin_output does not zero). 0 where SWAT+ carries no constituents for that object.
+      use constituent_mass_module, only : obcs
+      implicit none
+      integer, intent(in) :: iob, in
+      inflow_pfas_kg = 0.0_c_double
+      if (.not. allocated(obcs)) return
+      if (iob > size(obcs)) return
+      if (.not. allocated(obcs(iob)%hcsin_d)) return
+      if (in > size(obcs(iob)%hcsin_d)) return
+      if (.not. allocated(obcs(iob)%hcsin_d(in)%pfas)) return
+      if (pfas_k > size(obcs(iob)%hcsin_d(in)%pfas)) return
+      inflow_pfas_kg = real(obcs(iob)%hcsin_d(in)%pfas(pfas_k), c_double)
+      end function inflow_pfas_kg
 
       !! ================================================================
       subroutine drive_mode_line
@@ -2157,8 +2205,57 @@
       write (*,'(a,i0,a,i0,a,i0)') "   SFR drive: the networks disagree on ", nmiss_swat, &
         " SWAT+ channel links (sent as RUNOFF) and ", nmiss_map, " map pairs (no SWAT+ link); SFR reaches with RAIN /= 0: ", nrain
       deallocate (cnt, t_reach, t_src, t_exit, t_g, t_w, done, pos, two)
+      call drive_pfas_setup
       drv_ready = .true.
       end subroutine mf6_drive_setup
+
+      !! ================================================================
+      subroutine drive_pfas_setup
+      !! Q1158: bind SFT's CONCIFLW and CONCROFF beside the drive. A deck with no SFT under sft_path (a flow-only deck) runs the
+      !! drive without it and says so in the run's output; an SFT whose reach count is not SFR's is a named stop.
+      use pfas_module, only : npfas
+      implicit none
+      type(c_ptr) :: cp
+      integer :: ios
+      integer(c_int), pointer :: ncv => null()
+      cp = c_null_ptr
+      ios = p_get_value_ptr_int(trim(sft_path)//"/NCV"//c_null_char, cp)
+      if (ios /= 0 .or. .not. c_associated(cp)) then
+        write (*,'(a)') "   SFR drive PFAS: OFF, MF6 has no "//trim(sft_path)//" (no stream transport to price)"
+        return
+      end if
+      call c_f_pointer(cp, ncv)
+      if (int(ncv) /= n_sfr) call coupler_fatal("SFR drive PFAS: "//trim(sft_path)//"'s reach count is not SFR's")
+      call bind_sft_dbl("CONCIFLW", sft_ciflw)
+      call bind_sft_dbl("CONCROFF", sft_croff)
+      allocate (drv_pm(size(drv_hin)), drv_pq(size(drv_hin)))
+      drv_pm = 0.0_c_double; drv_pq = 0.0_c_double
+      allocate (dpf_min(n_sfr), dpf_mro(n_sfr), ciflw_day(n_sfr), croff_day(n_sfr))
+      dpf_min = 0.0_c_double; dpf_mro = 0.0_c_double; ciflw_day = 0.0_c_double; croff_day = 0.0_c_double
+      open (newunit=dpf_iu, file="mf6_drive_pfas.out", status="replace", action="write")
+      write (dpf_iu,'(a,i0,a)') "day swat_kg set_kg dry_kg aqu_kg scale_kg residual_kg   (Q1158, per MF6 day over the driven " // &
+        "channels, compound ", pfas_k, ": swat = SWAT+'s PFAS in their inflows; set = SFT CONCIFLW x INFLOW + CONCROFF x " // &
+        "RUNOFF as MF6 reads them; residual = swat - set - dry - aqu - scale)"
+      flush (dpf_iu)
+      dpf_ready = .true.
+      write (*,'(a,i0,a,i0,a,a)') "   SFR drive PFAS: ON, compound ", pfas_k, " of the ", npfas, &
+        " SWAT+ simulates sets SFT CONCIFLW/CONCROFF on the driven reaches of ", trim(sft_path)
+      if (pfas_k > npfas) write (*,'(a)') "   SFR drive PFAS: SWAT+ simulates no such compound, so every concentration set is 0"
+      end subroutine drive_pfas_setup
+
+      subroutine bind_sft_dbl(name, p)
+      !! Q1158: bind a per-reach double array of the SFT package at sft_path; a named stop if MF6 does not expose it.
+      character(len=*), intent(in) :: name
+      real(c_double), pointer, intent(inout) :: p(:)
+      type(c_ptr) :: cp
+      integer :: ios
+      character(len=256) :: addr
+      addr = trim(sft_path)//"/"//name
+      cp = c_null_ptr
+      ios = p_get_value_ptr_double(trim(addr)//c_null_char, cp)
+      if (ios /= 0 .or. .not. c_associated(cp)) call coupler_fatal("SFR drive PFAS: cannot bind MF6 variable "//trim(addr))
+      call c_f_pointer(cp, p, [n_sfr])
+      end subroutine bind_sft_dbl
 
       !! ================================================================
       subroutine push_drive(first)
@@ -2170,14 +2267,20 @@
       use hydrograph_module, only : ob
       implicit none
       logical, intent(in) :: first
-      integer :: k, kk, g, iob, in, e, h, ne, r
+      integer :: k, kk, g, iob, in, e, h, ne, r, s
       real(c_double) :: q, swat, lat, tolat, aqu, ssum, wd, inj, ro
+      real(c_double) :: m, latm, pm, d_swat, d_set, d_dry, d_aqu, d_scale
       logical :: dyn
       if (.not. first) then
         drv_inflow(1:n_sfr) = inflow_day(:)
         drv_runoff(1:n_sfr) = runoff_day(:)
+        if (dpf_ready) then                            !! Q1158: and the day's PFAS concentrations with them
+          sft_ciflw(1:n_sfr) = ciflw_day(:)
+          sft_croff(1:n_sfr) = croff_day(:)
+        end if
         return
       end if
+      d_swat = 0.0_c_double; d_set = 0.0_c_double; d_dry = 0.0_c_double; d_aqu = 0.0_c_double; d_scale = 0.0_c_double
       if (drv_capday /= mf6_daycount) call coupler_fatal( &
         "SFR drive: no inflow capture for this coupled day (mf6_drive_capture must run in command before hydin_output)")
       if (drv_record .and. any(drv_rain(1:n_sfr) /= 0.0_c_double)) drv_raindays = drv_raindays + 1
@@ -2185,21 +2288,42 @@
       do k = 1, size(drv_reach)
         drv_inflow(drv_reach(k)) = 0.0_c_double
         drv_runoff(drv_reach(k)) = 0.0_c_double
+        if (dpf_ready) then
+          dpf_min(drv_reach(k)) = 0.0_c_double
+          dpf_mro(drv_reach(k)) = 0.0_c_double
+        end if
       end do
       do k = 1, n_order
         g = drv_order(k); iob = gis_ob(g)
-        swat = 0.0_c_double; lat = 0.0_c_double; tolat = 0.0_c_double; aqu = 0.0_c_double
+        swat = 0.0_c_double; lat = 0.0_c_double; tolat = 0.0_c_double; aqu = 0.0_c_double; latm = 0.0_c_double
         if (iob > 0) then
           if (ob(iob)%rcv_tot > 0) then
             do in = 1, ob(iob)%rcv_tot
-              q = drv_hin(drv_inptr(g) + in - 1)      !! captured before hydin_output zeroed ob%hin_d
+              s = drv_inptr(g) + in - 1
+              q = drv_hin(s)                           !! captured before hydin_output zeroed ob%hin_d
               swat = swat + q
+              !! Q1158: the PFAS this water carries. The daily drive pushes the captured water itself (q = drv_pq, so m = pm
+              !! exactly: q / q is 1 in IEEE arithmetic). The same-day loop pushes a trial's or a mean's volume, priced at the
+              !! concentration SWAT+ gave the captured water; the difference is counted as SCALE. Mass with no water is DRY.
+              m = 0.0_c_double
+              if (dpf_ready) then
+                pm = drv_pm(s)
+                d_swat = d_swat + pm
+                if (drv_pq(s) > 0.0_c_double .and. q > 0.0_c_double) then
+                  m = pm * (q / drv_pq(s))
+                  d_scale = d_scale + (pm - m)
+                else
+                  d_dry = d_dry + pm
+                end if
+              end if
               if (ob(iob)%obtyp_in(in) == "aqu") then
                 aqu = aqu + q                          !! Q1130 M1 withholds it (hin_d = 0): injected nowhere
+                d_aqu = d_aqu + m                      !! withheld with its water (hcsin_d = 0 there, so 0)
                 cycle
               end if
               if (ob(iob)%obtyp_in(in) /= "chandeg" .and. ob(iob)%obtyp_in(in) /= "cha") then
                 lat = lat + q                          !! hru, ru, res, recall, ...: lateral
+                latm = latm + m
                 cycle
               end if
               h = int(ob(ob(iob)%obj_in(in))%gis_id)
@@ -2210,6 +2334,7 @@
               end do
               if (ne == 0) then
                 lat = lat + q; tolat = tolat + q       !! SWAT+ links h -> g, SFR has no entry for it: lateral, and counted
+                latm = latm + m
                 cycle
               end if
               if (drv_record .and. ne > 1 .and. dyn .and. .not. (ssum > 0.0_c_double)) drv_fallback = drv_fallback + 1
@@ -2224,6 +2349,7 @@
                   wd = ent_w(e)
                 end if
                 drv_inflow(ent_reach(e)) = drv_inflow(ent_reach(e)) + wd * q
+                if (dpf_ready) dpf_min(ent_reach(e)) = dpf_min(ent_reach(e)) + wd * m
               end do
             end do
           end if
@@ -2232,6 +2358,7 @@
         do kk = drv_ptr(g), drv_ptr(g + 1) - 1
           r = drv_reach(kk)
           drv_runoff(r) = lat * drv_wlen(kk)
+          if (dpf_ready) dpf_mro(r) = latm * drv_wlen(kk)
           inj = inj + drv_inflow(r); ro = ro + drv_runoff(r)
           drv_s(drv_exit(r)) = drv_s(drv_exit(r)) + drv_inflow(r) + drv_runoff(r)
         end do
@@ -2244,6 +2371,37 @@
       if (drv_iu /= 0 .and. drv_record) flush (drv_iu)
       inflow_day(:) = drv_inflow(1:n_sfr)
       runoff_day(:) = drv_runoff(1:n_sfr)
+      if (dpf_ready) then
+        !! Q1158: concentration = mass / volume per driven reach, in ng/L (kg * 1e9 / m3). A reach given mass with no volume
+        !! (a zero split weight times a positive flow cannot do it, so only rounding) books it DRY. SET is read back from the
+        !! arrays MF6 reads, times the volumes it reads, so the check closes on the object, not on this routine's own sums.
+        do k = 1, size(drv_reach)
+          r = drv_reach(k)
+          sft_ciflw(r) = 0.0_c_double; sft_croff(r) = 0.0_c_double
+          if (drv_inflow(r) > 0.0_c_double) then
+            sft_ciflw(r) = dpf_min(r) * 1.0e9_c_double / drv_inflow(r)
+          else
+            d_dry = d_dry + dpf_min(r)
+          end if
+          if (drv_runoff(r) > 0.0_c_double) then
+            sft_croff(r) = dpf_mro(r) * 1.0e9_c_double / drv_runoff(r)
+          else
+            d_dry = d_dry + dpf_mro(r)
+          end if
+          d_set = d_set + (sft_ciflw(r) * drv_inflow(r) + sft_croff(r) * drv_runoff(r)) * 1.0e-9_c_double
+        end do
+        ciflw_day(:) = sft_ciflw(1:n_sfr)
+        croff_day(:) = sft_croff(1:n_sfr)
+        if (drv_record) then
+          dpf_cum_swat = dpf_cum_swat + d_swat; dpf_cum_set = dpf_cum_set + d_set
+          dpf_cum_dry = dpf_cum_dry + d_dry; dpf_cum_aqu = dpf_cum_aqu + d_aqu; dpf_cum_scale = dpf_cum_scale + d_scale
+          if (dpf_iu /= 0) then
+            write (dpf_iu,'(i0,6(1x,es16.8))') mf6_daycount, d_swat, d_set, d_dry, d_aqu, d_scale, &
+              d_swat - d_set - d_dry - d_aqu - d_scale
+            flush (dpf_iu)
+          end if
+        end if
+      end if
       end subroutine push_drive
 
       !! ================================================================

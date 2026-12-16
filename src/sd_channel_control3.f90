@@ -23,7 +23,7 @@
       use pfas_cha_module, only : pfas_src_load, pfdiag_src, pfled_hin, pfled_src, pfled_gw
       use mf6_coupler, only : mf6_baseflow_active, mf6_channel_exchange, mf6_sameday_exchange, &
                               mf6_pfas_disch_active, mf6_channel_pfas, mf6_pfas_compound, &
-                              mf6_note_unmet, mf6_drain_active, mf6_drain_channel
+                              mf6_note_unmet, mf6_drain_active, mf6_drain_channel, mf6_note_pfas_entered
 
       implicit none
 
@@ -166,13 +166,14 @@
           call mf6_note_unmet (int(ob(icmd)%gis_id), -ht1%flo)
           ht1%flo = 0.
         end if
-        !! groundwater PFAS discharge (kg/day) from MF6 GWT into the channel
+        !! groundwater PFAS discharge (kg/day) from MF6 GWT into the channel. Q1158g: read here, ADDED below with the point
+        !! sources: hcs1 is set to the inflow again before routing ("set constituents (rtb salt)"), which erased an add made
+        !! here in every coupled run from 2026-06-25 (FINDING-UPLEG-PFAS-NEVER-ENTERS-THE-CHANNEL.md).
         if (mf6_pfas_disch_active() .and. npfas > 0 .and. cs_db%num_tot > 0) then
           ipf = mf6_pfas_compound()
           if (ipf >= 1 .and. ipf <= npfas) then
             mf6_gw_ipf = ipf
             mf6_gw_pf = real(mf6_channel_pfas(int(ob(icmd)%gis_id)))
-            hcs1%pfas(ipf) = hcs1%pfas(ipf) + mf6_gw_pf
           end if
         end if
       !! if connected to aquifer - add flow (native; skipped when MF6 active)
@@ -272,6 +273,11 @@
             hcs1%pfas(ipf) = hcs1%pfas(ipf) + pfas_src_load(jrch, ipf)
             pfdiag_src = pfdiag_src + pfas_src_load(jrch, ipf)
           end do
+        end if
+        !! Q1158g: MF6's groundwater PFAS of this channel, read above, enters with the channel's other inflow
+        if (mf6_gw_ipf >= 1) then
+          hcs1%pfas(mf6_gw_ipf) = hcs1%pfas(mf6_gw_ipf) + mf6_gw_pf
+          call mf6_note_pfas_entered (mf6_gw_pf)
         end if
         call pfas_cha
         obcs(icmd)%hd(1)%pfas = hcs2%pfas

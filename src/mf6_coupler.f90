@@ -34,7 +34,7 @@
       private
       public :: mf6_coupler_init, mf6_coupler_step, mf6_coupler_finalize
       public :: mf6_active, mf6_baseflow_active, mf6_channel_baseflow
-      public :: mf6_pfas_disch_active, mf6_channel_pfas, mf6_pfas_compound
+      public :: mf6_pfas_disch_active, mf6_channel_pfas, mf6_pfas_compound, mf6_note_pfas_entered
       public :: mf6_withhold_aquifer, mf6_note_unmet
       public :: mf6_channel_mapped
       public :: mf6_drive_capture
@@ -348,6 +348,8 @@
       character(len=256) :: gwtx_addr = "PFAS/X"
       character(len=256) :: igwf_addr = "MODFLOW_SFR/SFR_0/IGWFNODE"
       real(c_double) :: pfas_disch_cum = 0.0_c_double   !! cumulative kg discharged
+      real(c_double) :: pdis_last = 0.0_c_double        !! Q1158g: the last day's pull (kg), which no day of the run reads
+      real(c_double) :: pfas_entered_cum = 0.0_c_double !! Q1158g: groundwater PFAS added to SWAT+ channels (kg)
 
       !! ---- drain return route (MF6-DRAIN-WATER-RETURNS-TO-SWAT) ----------------------------------------------------
       !! The water MF6's DRN package drn_0 takes from the aquifer is given to the SWAT+ channel or water body that
@@ -712,6 +714,7 @@
               do e = 0, max_gis
                 pfas_disch_cum = pfas_disch_cum + pfas_chan(e)
               end do
+              pdis_last = sum(pfas_chan)
             end if
             exit
           end if
@@ -846,7 +849,18 @@
       do e = 0, max_gis
         pfas_disch_cum = pfas_disch_cum + pfas_chan(e)
       end do
+      pdis_last = sum(pfas_chan)
       end subroutine pull_pfas_discharge
+
+      !! ================================================================
+      subroutine mf6_note_pfas_entered (kg)
+      !! Q1158g: the channel adds MF6's groundwater PFAS to its inflow before routing; the run's sum is printed against the
+      !! pulls (sd_channel_control3).
+      real, intent(in) :: kg
+      if (sd_trial) return                     !! a trial pass records nothing (as mf6_note_unmet)
+      !$omp atomic
+      pfas_entered_cum = pfas_entered_cum + real(kg, c_double)
+      end subroutine mf6_note_pfas_entered
 
       !! ================================================================
       subroutine pull_pfas_discharge_part(w, first)
@@ -1644,6 +1658,9 @@
         "   PFAS loaded to aquifer    = ", pfas_src_cum, " ug"
       if (pdis_ready) write (*,'(a,es12.4,a)') &
         "   PFAS discharged to stream = ", pfas_disch_cum, " kg"
+      if (pdis_ready) write (*,'(a,es16.8,a,es16.8,a)') &
+        "   PFAS groundwater into SWAT+ channels ", pfas_entered_cum, " kg; pulled less the last day's pull ", &
+        pfas_disch_cum - pdis_last, " kg (Q1158g)"
       if (drn_ready) then
         !! drain return: the last year's rows (each receiver's pending is its pull of the last coupled day), then the run's sums
         if (drn_year >= 0) call drain_year_print(.true.)

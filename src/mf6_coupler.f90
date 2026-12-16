@@ -328,6 +328,7 @@
       integer :: n_src = 0          !! number of SRC cells (BOUND size)
       integer :: pfas_k = 1         !! which simulated PFAS compound (PFOS) feeds GWT
       logical :: swat_pfas_on = .true.   !! Q1158b: mf6.con line 6 = 0 turns SWAT+'s PFAS into MF6 OFF (drive and leaching)
+      logical :: allow_no_swat_pfas = .false.   !! Q1158d: mf6.con line 6 = 2, a named diagnostic: the drive with no SWAT+ PFAS
       integer, allocatable :: leach_src(:)  !! 0-based SRC cell index per link
       integer, allocatable :: leach_hru(:)  !! SWAT+ HRU id per link
       real,    allocatable :: leach_ov(:)   !! overlap area (ha) per link
@@ -420,9 +421,10 @@
       call read_setting(iu, tmp)
       if (len_trim(tmp) > 0) then
         read (tmp,*,iostat=ios) k_on
-        if (ios /= 0 .or. (k_on /= 0 .and. k_on /= 1)) &
-          call coupler_fatal("mf6.con line 6 (SWAT+ PFAS into MF6) must be 0 or 1: "//trim(tmp))
-        swat_pfas_on = (k_on == 1)
+        if (ios /= 0 .or. k_on < 0 .or. k_on > 2) &
+          call coupler_fatal("mf6.con line 6 (SWAT+ PFAS into MF6) must be 0, 1 or 2: "//trim(tmp))
+        swat_pfas_on = (k_on >= 1)
+        allow_no_swat_pfas = (k_on == 2)     !! Q1158d: on, and a deck with no SWAT+ PFAS is run as a named diagnostic
       end if
       close (iu)
       if (gwf_cadence < 1) gwf_cadence = 1
@@ -2263,7 +2265,17 @@
       write (*,'(a,i0,a,i0,a,a)') "   SFR drive PFAS: ON, compound ", pfas_k, " of the ", npfas, &
         " SWAT+ simulates sets SFT CONCIFLW/CONCROFF on the driven reaches of ", trim(sft_path)
       if (.not. swat_pfas_on) write (*,'(a)') "   SFR drive PFAS: SWAT+ PFAS OFF (mf6.con line 6 = 0), so every concentration set is 0"
-      if (pfas_k > npfas) write (*,'(a)') "   SFR drive PFAS: SWAT+ simulates no such compound, so every concentration set is 0"
+      !! Q1158d: the drive cuts SFR at every channel boundary and SWAT+ carries the PFAS between channels (up leg in, drive
+      !! out). With no such compound in SWAT+ (no pfas.dat) the groundwater PFAS of each channel leaves at its cut outlet and
+      !! reaches no channel below: a named stop, unless mf6.con line 6 = 2 names the run a diagnostic (the routing broken
+      !! build, FINDING-TB-DECK-HAS-NO-SWATPLUS-PFAS.md M3).
+      if (pfas_k > npfas) then
+        if (.not. allow_no_swat_pfas) call coupler_fatal("SFR drive PFAS: the deck runs stream transport (SFT) under the "// &
+          "drive but SWAT+ simulates no PFAS compound (no pfas.dat): groundwater PFAS would leave the stream at every channel "// &
+          "outlet. Add pfas.dat, or set mf6.con line 6 = 2 for a named diagnostic run")
+        write (*,'(a)') "   SFR drive PFAS: DIAGNOSTIC (mf6.con line 6 = 2): SWAT+ simulates no such compound, so every "// &
+          "concentration set is 0 and groundwater PFAS leaves the stream at every channel outlet"
+      end if
       end subroutine drive_pfas_setup
 
       subroutine bind_sft_dbl(name, p)

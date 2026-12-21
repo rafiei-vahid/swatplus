@@ -1,7 +1,7 @@
       subroutine topohyd_init
     
       use hydrograph_module, only : sp_ob, sp_ob1, ob
-      use hru_module, only : hru, ihru, snodb
+      use hru_module, only : hru, ihru, snodb, snodb17
       use hydrology_data_module
       use topography_data_module
       use soil_data_module
@@ -48,6 +48,7 @@
         !! set hru snow parameters
         isno_db = hru(ihru)%dbs%snow
         hru(ihru)%sno = snodb(isno_db)
+        hru(ihru)%sno17 = snodb17(isno_db)      !! SWATPLUS-SNOW-FIX: SNOW-17 columns (defaults unless snow_mth 2 read them)
         !! shape parameters to describes area of snow cover as a function of amount of snow
         call ascrv(.5, .95, hru(ihru)%sno%cov50, .95, hru(ihru)%snocov1, hru(ihru)%snocov2)
 

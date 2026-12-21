@@ -5,7 +5,7 @@
       use time_module
       use aquifer_module
       use hru_module, only : hru, cn2, fertno3, fertnh3, fertorgn, fertorgp, fertsolp,   &
-        ihru, ipl, isol,  phubase, sol_sumno3, sol_sumsolp, qtile, snodb, sdr
+        ihru, ipl, isol,  phubase, sol_sumno3, sol_sumsolp, qtile, snodb, snodb17, sdr
       use soil_module
       use plant_module
       use plant_data_module
@@ -1054,6 +1054,7 @@
             snow_prev = hru(j)%dbsc%snow
             hru(j)%dbsc%snow = d_tbl%act(iac)%file_pointer
             hru(j)%sno = snodb(ilu)
+            hru(j)%sno17 = snodb17(ilu)
             !! write to lu_change output file
             write (3612,*) j, time%yrc, time%mo, time%day_mo,  " SNOW_CHANGE ",        &
                     snow_prev, hru(j)%dbsc%snow, "   0   0"

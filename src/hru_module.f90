@@ -1,5 +1,7 @@
       module hru_module
     
+      use snow17_module, only : snow17_parameters, snow17_state
+
       implicit none
       
       integer :: isep = 0            !          |
@@ -81,6 +83,7 @@
          real :: init_mm = 0.     !mm H20        |initial snow water content at start of simulation
       end type snow_parameters
       type (snow_parameters), dimension (:), allocatable :: snodb
+      type (snow17_parameters), dimension (:), allocatable :: snodb17   !SNOW-17 columns of snow.sno (snow_mth 2 only)
       
       type subsurface_drainage_parameters
         character(len=40) :: name = "null"
@@ -256,6 +259,9 @@
         real :: wet_hc = 0.                     !mm/h       |hydraulic conductivity of upper layer - wetlands
         real :: sno_mm = 0.                     !mm H2O     |amount of water in snow on current day
         real :: snotmp = 0.                     !deg C      |snow pack temperature carried from day to day (snow_mth 1 only)
+        type (snow17_parameters) :: sno17       !           |SNOW-17 parameters (snow_mth 2 only)
+        type (snow17_state) :: s17              !           |SNOW-17 state carried from day to day (snow_mth 2 only)
+        real :: s17_twe = 0.                    !mm H2O     |the SNOW-17 pack as the last call returned it (snow_mth 2 only)
         real :: water_seep = 0.
         real :: water_evap = 0.
         real :: wet_obank_in = 0.               !mm         |inflow from overbank into wetlands

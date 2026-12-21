@@ -2,6 +2,7 @@
       
        use input_file_module
        use basin_module
+       use snow17_module, only : snow17_built
       
        implicit none
        
@@ -30,19 +31,23 @@
          if (eof < 0) exit
          read (codes_line,*,iostat=eof) bsn_cc
          if (eof < 0) exit
+         !! the slash ends the list, so a line without snow_mth leaves it at 0 (a defined outcome, unlike an end-of-record
+         !! read, after which every item is undefined)
+         bsn_snow_mth = 0
+         codes_line = trim(codes_line)//' /'
          read (codes_line,*,iostat=ios_snow) bsn_cc, bsn_snow_mth
          if (ios_snow > 0) then
            write (*,'(a)') "codes.bsn: the value after idc_till (snow_mth) is not an integer; stopping"
            stop 1
          end if
          if (ios_snow < 0) bsn_snow_mth = 0
-         if (bsn_snow_mth == 2) then
+         if (bsn_snow_mth == 2 .and. .not. snow17_built) then
            write (*,'(a)') "codes.bsn: snow_mth 2 (SNOW-17) is not in this build; stopping"
            stop 1
          end if
-         if (bsn_snow_mth /= 0 .and. bsn_snow_mth /= 1) then
+         if (bsn_snow_mth < 0 .or. bsn_snow_mth > 2) then
            write (*,'(a,i0,a)') "codes.bsn: snow_mth ", bsn_snow_mth, &
-             " is not a snow method (0 as coded, 1 the pack temperature carried); stopping"
+             " is not a snow method (0 as coded, 1 the pack temperature carried, 2 SNOW-17); stopping"
            stop 1
          end if
          if (bsn_snow_mth /= 0) write (*,'(a,i0)') "codes.bsn: snow method snow_mth = ", bsn_snow_mth

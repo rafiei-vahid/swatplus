@@ -35,7 +35,7 @@
       use climate_module, only:  w
       use output_landscape_module
       use basin_module, only : bsn_snow_mth
-      use snow17_module, only : snow17_step
+      use snow17_module, only : snow17_step, snow17_state
 
       implicit none
 
@@ -52,6 +52,7 @@
       real :: sfall17 !mm H2O   |snowfall after scf (snow_mth 2)
       real :: cov17 !none       |areal snow cover (snow_mth 2)
       real :: pcp17 !mm H2O     |precip_eff before the call (snow_mth 2)
+      real :: rel17 !mm H2O     |water a pack left when sublimation took all its ice, released to the ground (snow_mth 2)
 
       snotmp = 0.
 
@@ -60,7 +61,8 @@
         !! SWATPLUS-SNOW-FIX: snow_mth 2 is SNOW-17 after Anderson (2006), in snow17_module, one HRU-day per call.
         if (bsn_snow_mth == 2) then
           !! sno_mm is changed outside this routine (snow_init at the start, sublimation in et_act): settle the pack to it.
-          !! A loss comes from the ice first, then the liquid; a gain goes to the ice.
+          !! A loss comes from the ice first, then the liquid; a gain goes to the ice. If the loss takes all the ice, what water
+          !! is left (liquid, lagged, stored) reaches the ground today with the precipitation, and the state starts again from 0.
           !! s17_twe is the pack the last call returned (0 at the start), so lagged and stored water are not mistaken for a gain.
           dwe = hru(j)%sno_mm - hru(j)%s17_twe
           if (abs(dwe) > 1.e-6) then
@@ -78,13 +80,22 @@
             end if
           end if
           pcp17 = precip_eff
-          call snow17_step (hru(j)%sno17, hru(j)%s17, precip_eff, w%tave, time%yrc, time%day,     &
+          rel17 = 0.
+          if (hru(j)%s17%we <= 0. .and. hru(j)%s17_twe > 0.) then
+            rel17 = max(0., hru(j)%sno_mm)
+            hru(j)%s17 = snow17_state()
+            hru(j)%sno_mm = 0.
+          end if
+          call snow17_step (hru(j)%sno17, hru(j)%s17, pcp17, w%tave, time%yrc, time%day,     &
                        ob(hru(j)%obj_no)%lat, hru(j)%topo%elev, rm17, sfall17, twe17, cov17)
+          !! the day's rain: none on a snow day (the split is all or nothing), else the precipitation; water a sublimated pack
+          !! released above counts as melt
           if (sfall17 > 0.) then
             rain17 = 0.
           else
             rain17 = precip_eff
           end if
+          rm17 = rm17 + rel17
           snofall = sfall17
           snomlt = max(0., rm17 - rain17)
           hru(j)%sno_mm = twe17

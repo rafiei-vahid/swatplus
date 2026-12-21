@@ -34,7 +34,8 @@
       use hru_module, only : hru, ihru, precip_eff, snofall, snomlt 
       use climate_module, only:  w
       use output_landscape_module
-      
+      use basin_module, only : bsn_snow_mth
+
       implicit none
 
       integer :: j !none       |HRU number
@@ -48,8 +49,13 @@
 
       j = ihru
 
+        !! SWATPLUS-SNOW-FIX: as coded (snow_mth 0) the lag below starts from 0 on every call, so no pack temperature is carried
+        !! from one day to the next. snow_mth 1 starts it from yesterday's value, held per HRU (0 at the start of the run).
+        if (bsn_snow_mth == 1) snotmp = hru(j)%snotmp
+
         !! estimate snow pack temperature
         snotmp = snotmp * (1. - hru(j)%sno%timp) + w%tave * hru(j)%sno%timp
+        if (bsn_snow_mth == 1) hru(j)%snotmp = snotmp
 
         if (w%tave <= hru(j)%sno%falltmp) then
           !! calculate snow fall

@@ -9,20 +9,43 @@
        character (len=80) :: header  !             |header
        integer :: eof !             |end of file
        logical :: i_exist               !             |check to determine if file exists
-       
+       character (len=4000) :: codes_line  !        |SWATPLUS-SNOW-FIX: the codes line, read once, parsed twice
+       integer :: ios_snow                 !        |iostat of the read with the trailing snow_mth
+
        eof = 0
-      
+
        !! read basin
        inquire (file=in_basin%codes_bas, exist=i_exist)
-       if (i_exist .or. in_basin%codes_bas /= "null") then      
-       do 
+       if (i_exist .or. in_basin%codes_bas /= "null") then
+       do
          open (107,file=in_basin%codes_bas)
          read (107,*,iostat=eof) titldum
          if (eof < 0) exit
          read (107,*,iostat=eof) header
          if (eof < 0) exit
-         read (107,*,iostat=eof) bsn_cc
+         !! SWATPLUS-SNOW-FIX: the codes line is read into a string, and bsn_cc is read from it as it was read from the file.
+         !! A second read of the same string takes one more value, snow_mth, if the line carries one. The read never takes a
+         !! second record, so a codes.bsn written before the switch keeps snow_mth = 0 and every other value it had.
+         read (107,'(a)',iostat=eof) codes_line
          if (eof < 0) exit
+         read (codes_line,*,iostat=eof) bsn_cc
+         if (eof < 0) exit
+         read (codes_line,*,iostat=ios_snow) bsn_cc, bsn_snow_mth
+         if (ios_snow > 0) then
+           write (*,'(a)') "codes.bsn: the value after idc_till (snow_mth) is not an integer; stopping"
+           stop 1
+         end if
+         if (ios_snow < 0) bsn_snow_mth = 0
+         if (bsn_snow_mth == 2) then
+           write (*,'(a)') "codes.bsn: snow_mth 2 (SNOW-17) is not in this build; stopping"
+           stop 1
+         end if
+         if (bsn_snow_mth /= 0 .and. bsn_snow_mth /= 1) then
+           write (*,'(a,i0,a)') "codes.bsn: snow_mth ", bsn_snow_mth, &
+             " is not a snow method (0 as coded, 1 the pack temperature carried); stopping"
+           stop 1
+         end if
+         if (bsn_snow_mth /= 0) write (*,'(a,i0)') "codes.bsn: snow method snow_mth = ", bsn_snow_mth
          exit
        enddo
        endif

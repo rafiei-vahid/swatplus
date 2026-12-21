@@ -3360,7 +3360,7 @@
                 !! by one (step 5b's closing trial, now run at every test of a wait). In the sweeps record that trial is
                 !! kind 3 when the day closes on it, as before, and kind 4 when the day goes on
                 if (kind /= 1) then
-                  sd_hin_keep(:) = sd_hin_new(:)
+                  sd_hin_keep(:) = sd_hin_new(:); sd_pm_keep(:) = sd_pm_new(:)   !! Q1158c: the PFAS goes with its volumes
                   call run_trial (mf6_daycount)
                   call inflow_change (sd_hin_new, sd_hin_push, dmax, gmax, within)
                   call unmet_step (kind, cl)
@@ -3376,7 +3376,7 @@
                 end if
                 if (kind /= 1) then
                   !! the day goes on: the share trial's inflows are the test's, as after a volume trial that did not pass
-                  sd_hin_new(:) = sd_hin_keep(:)
+                  sd_hin_new(:) = sd_hin_keep(:); sd_pm_new(:) = sd_pm_keep(:)
                   call inflow_change (sd_hin_new, sd_hin_push, dmax, gmax, within)
                 end if
               else if (sd_un_n > 0) then

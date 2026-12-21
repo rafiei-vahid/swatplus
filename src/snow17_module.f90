@@ -42,7 +42,8 @@
 !!    plwhc   |none       |liquid water holding capacity, as a fraction of the ice
 !!    daygm   |mm/day     |melt at the ground-snow interface
 !!    adc(11) |none       |areal depletion curve: cover at W/Ai = 0, 0.1, ..., 1.0
-!!    The defaults are the parameter set P1 of the oracle kit.
+!!    The defaults are the parameter set P1 of the oracle kit, except scf = 1.0, so that a snow.sno row without
+!!    these columns neither makes nor loses water (P1 has scf 1.15).
 
       implicit none
 
@@ -53,7 +54,7 @@
       logical, parameter :: snow17_built = .true.
 
       type snow17_parameters
-        real :: scf = 1.15
+        real :: scf = 1.0
         real :: mfmax = 1.35
         real :: mfmin = 0.35
         real :: uadj = 0.125

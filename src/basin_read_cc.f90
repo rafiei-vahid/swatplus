@@ -34,13 +34,17 @@
          !! the slash ends the list, so a line without snow_mth leaves it at 0 (a defined outcome, unlike an end-of-record
          !! read, after which every item is undefined)
          bsn_snow_mth = 0
+         bsn_wet_sno = 0
          codes_line = trim(codes_line)//' /'
-         read (codes_line,*,iostat=ios_snow) bsn_cc, bsn_snow_mth
+         read (codes_line,*,iostat=ios_snow) bsn_cc, bsn_snow_mth, bsn_wet_sno
          if (ios_snow > 0) then
-           write (*,'(a)') "codes.bsn: the value after idc_till (snow_mth) is not an integer; stopping"
+           write (*,'(a)') "codes.bsn: a value after idc_till (snow_mth, wet_sno) is not an integer; stopping"
            stop 1
          end if
-         if (ios_snow < 0) bsn_snow_mth = 0
+         if (ios_snow < 0) then
+           bsn_snow_mth = 0
+           bsn_wet_sno = 0
+         end if
          if (bsn_snow_mth == 2 .and. .not. snow17_built) then
            write (*,'(a)') "codes.bsn: snow_mth 2 (SNOW-17) is not in this build; stopping"
            stop 1
@@ -50,7 +54,13 @@
              " is not a snow method (0 as coded, 1 the pack temperature carried, 2 SNOW-17); stopping"
            stop 1
          end if
+         if (bsn_wet_sno < 0 .or. bsn_wet_sno > 1) then
+           write (*,'(a,i0,a)') "codes.bsn: wet_sno ", bsn_wet_sno, &
+             " is not a wetland snow choice (0 as coded, 1 the snow in the pack or the pond, never both); stopping"
+           stop 1
+         end if
          if (bsn_snow_mth /= 0) write (*,'(a,i0)') "codes.bsn: snow method snow_mth = ", bsn_snow_mth
+         if (bsn_wet_sno /= 0) write (*,'(a,i0)') "codes.bsn: wetland snow wet_sno = ", bsn_wet_sno
          exit
        enddo
        endif

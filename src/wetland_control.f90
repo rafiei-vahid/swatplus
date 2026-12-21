@@ -3,7 +3,7 @@
       use reservoir_data_module
       use reservoir_module
       use hru_module, only : hru, sedyld, sanyld, silyld, clayld, sagyld, lagyld, grayld, sedminps, sedminpa,   &
-        surqno3, sedorgn, sedorgp, ihru, surfq, tconc, usle_cfac, cklsp, hhsurfq
+        surqno3, sedorgn, sedorgp, ihru, surfq, tconc, usle_cfac, cklsp, hhsurfq, snofall, snomlt
       use conditional_module
       use climate_module
       use hydrograph_module
@@ -48,6 +48,7 @@
       real :: dep_init
       real :: volseep
       real :: volex
+      real :: wet_pcp                 !mm H2O        |the day's water reaching the pond from above
       real :: swst(20) = 0.
 !! initialized locals => implicit SAVE => shared across threads (see res_hydro.f90)
 !$omp threadprivate(bypass, swst)
@@ -74,8 +75,16 @@
       dep_init = wet_ob(j)%depth !m
       
       !! add precipitation - mm*ha*10.=m3 (used same area for infiltration and soil evap)
-      wet_wat_d(j)%precip = w%precip * wsa1 !m3
-      wet_ob(j)%depth = wet_ob(j)%depth + w%precip / 1000.  !m  Jaehak 2022
+      !! SWATPLUS-SNOW-FIX: as coded (wet_sno 0) the pond takes the whole precipitation, snowfall included, while sq_snom (called
+      !! before this routine) also puts the snowfall in the HRU's pack; the pack's melt then goes to precip_eff, which a wetland HRU
+      !! does not read. wet_sno 1: the snowfall stays in the pack and the melt reaches the pond.
+      if (bsn_wet_sno == 1) then
+        wet_pcp = max(0., w%precip - snofall + snomlt)
+      else
+        wet_pcp = w%precip
+      end if
+      wet_wat_d(j)%precip = wet_pcp * wsa1 !m3
+      wet_ob(j)%depth = wet_ob(j)%depth + wet_pcp / 1000.  !m  Jaehak 2022
       wet(j)%flo =  wet(j)%flo + wet_wat_d(j)%precip !m3
       
       !! add irrigation water to the paddy/wetland storage 

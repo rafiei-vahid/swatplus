@@ -75,6 +75,12 @@
 
       end type basin_control_codes
       type (basin_control_codes) :: bsn_cc
+      !! SWATPLUS-SNOW-FIX: the snow method, read from an optional trailing column of codes.bsn (snow_mth) by basin_read_cc.
+      !! It is not a field of basin_control_codes: bsn_cc is read list-directed as a whole, and a new field there would make
+      !! every codes.bsn written before it read one value short. 0 = sq_snom as coded (the default; a deck without the column),
+      !! 1 = the snow pack temperature carried from day to day (sq_snom resets it to 0 on every call as coded),
+      !! 2 = SNOW-17 (not in this build yet; refused at the read).
+      integer :: bsn_snow_mth = 0
 
       type basin_parms
         real :: evlai = 3.0         !! none          |leaf area index at which no evap occurs

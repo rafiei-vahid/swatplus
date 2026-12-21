@@ -3,7 +3,7 @@
       use reservoir_data_module
       use reservoir_module
       use hru_module, only : hru, sedyld, sanyld, silyld, clayld, sagyld, lagyld, grayld, sedminps, sedminpa,   &
-        surqno3, sedorgn, sedorgp, ihru, surfq, tconc, usle_cfac, cklsp, hhsurfq, snofall, snomlt
+        surqno3, sedorgn, sedorgp, ihru, surfq, tconc, usle_cfac, cklsp, hhsurfq, sno_dpe
       use conditional_module
       use climate_module
       use hydrograph_module
@@ -77,9 +77,10 @@
       !! add precipitation - mm*ha*10.=m3 (used same area for infiltration and soil evap)
       !! SWATPLUS-SNOW-FIX: as coded (wet_sno 0) the pond takes the whole precipitation, snowfall included, while sq_snom (called
       !! before this routine) also puts the snowfall in the HRU's pack; the pack's melt then goes to precip_eff, which a wetland HRU
-      !! does not read. wet_sno 1: the snowfall stays in the pack and the melt reaches the pond.
+      !! does not read. wet_sno 1: the pond takes the precipitation as sq_snom changed it (sno_dpe, hru_control): the snowfall and
+      !! any rain a pack holds stay in the pack, and its melt and released water reach the pond.
       if (bsn_wet_sno == 1) then
-        wet_pcp = max(0., w%precip - snofall + snomlt)
+        wet_pcp = max(0., w%precip + sno_dpe)
       else
         wet_pcp = w%precip
       end if

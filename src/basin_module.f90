@@ -84,7 +84,8 @@
       !! SWATPLUS-SNOW-FIX: the wetland HRU's snow, read from the optional trailing column after snow_mth (wet_sno).
       !! 0 = as coded: the pond takes the day's whole precipitation (wetland_control) while sq_snom also puts the day's snowfall
       !! in the HRU's pack, and the pack's melt goes to precip_eff, which a wetland HRU does not read; 1 = the pond takes the
-      !! precipitation less the day's snowfall plus the day's melt, so the snow is in the pack or in the pond, never both.
+      !! precipitation plus the change sq_snom made to precip_eff (less the snowfall and rain the pack holds, plus its melt and
+      !! released water), so the snow is in the pack or in the pond, never both, on every snow method.
       integer :: bsn_wet_sno = 0
 
       type basin_parms

@@ -318,6 +318,7 @@
       real :: sq_rto = 0.
       real :: snomlt = 0.
       real :: snofall = 0.
+      real :: sno_dpe = 0.     !! mm H2O |SWATPLUS-SNOW-FIX: the day's change of precip_eff across sq_snom (wet_sno 1 reads it)
       real :: fixn = 0.
       real :: qtile = 0.
       real :: latlyr = 0.            !!mm            |lateral flow in soil layer for the day
@@ -530,6 +531,7 @@
 !$omp threadprivate(precip_eff, qday, satexq_chan, qp_cms, sw_excess, snomlt, snofall)
 !$omp threadprivate(qtile, latlyr, inflpcp, canev, usle, vpd, pet_day, ep_day, es_day)
 !$omp threadprivate(ls_overq, latqrunon, etday, nd_30)
+!$omp threadprivate(sno_dpe)
 !! ihru is the current HRU dispatch index (set = ob(icmd)%num before hru_control).
 !$omp threadprivate(ihru)
 !! Module-level current-object INDEX scalars set per HRU and used to subscript arrays

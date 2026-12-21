@@ -9,7 +9,7 @@
          yr_skip, latq, sepbtm, igrz, iseptic, i_sep, filterw, sed_con, soln_con, solp_con,       & 
          orgn_con, orgp_con, cnday, percn, tileno3, sedorgn, sedorgp, surqno3, latno3,            &
          surqsolp, sedminpa, sedminps, fertn, fertp, fixn, grazn, grazp, ipl, qp_cms, qtile,      &
-         snofall, snomlt, usle, canev, ep_day, es_day, etday, inflpcp, isep, iwgen, ls_overq,     &
+         snofall, snomlt, sno_dpe, usle, canev, ep_day, es_day, etday, inflpcp, isep, iwgen, ls_overq,     &
          nd_30, pet_day, precip_eff, qday, latqrunon, gwsoilq, satexq, surf_bs, bss, bss_ex, brt, &
          gwsoiln, gwsoilp, satexq_chan, surqsalt, latqsalt, tilesalt, percsalt, urbqsalt,         & !rtb gwflow; rtb salt
          wetqsalt, wtspsalt, gwupsalt, surqcs, latqcs, tilecs, perccs, gwupcs, sedmcs, urbqcs,    &
@@ -258,7 +258,11 @@
         call sq_canopyint
 
         !! compute snow melt
+        !! SWATPLUS-SNOW-FIX: sno_dpe is what sq_snom took from the water reaching the ground (snowfall, rain a pack holds) or gave
+        !! to it (melt, water released), on every snow method; wetland_control reads it under wet_sno 1
+        sno_dpe = precip_eff
         call sq_snom
+        sno_dpe = precip_eff - sno_dpe
                   
         !!route overland flow across hru - add tile flow if not subirrigation or saturated buffer
         tile_fr_surf = 1.   !assume all tile goes overland until get saturated buffer dtbl
